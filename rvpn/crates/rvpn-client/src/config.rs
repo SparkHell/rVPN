@@ -829,7 +829,6 @@ impl DnsProxyConfig {
         self.host_records()?;
         if self.takes_over_system_dns() {
             anyhow::ensure!(cfg!(any(windows, target_os = "macos", target_os = "linux")), "此平台不支持系统 DNS 接管");
-            anyhow::ensure!(!tun.enabled || cfg!(target_os = "linux"), "TUN 模式目前仅支持 Linux");
             let servers = if tun.enabled && self.nameservers.is_empty() { &tun.dns_servers } else { &self.nameservers };
             let upstreams = rvpn_split_tunnel::dns_cache::DnsUpstreams::new(servers)?;
             upstreams.validate_listener(Self::SYSTEM_DNS_V4.parse()?)?;

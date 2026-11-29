@@ -15,6 +15,9 @@ enabled = true
 listen_address = "127.0.0.1:1088"
 
 [tun]
+# macOS IPv4 TUN: run with sudo and leave interface_name unset for automatic utun allocation.
+# Windows IPv4 TUN: run as Administrator with wintun.dll beside rvpn.exe.
+# Enable DNS takeover below or bind the DNS proxy to 127.0.0.1:53 and direct DNS clients there.
 enabled = false
 mtu = 1420
 # All IPv4 destinations are eligible for split routing. Private LAN addresses always bypass the tunnel.

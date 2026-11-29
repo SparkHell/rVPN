@@ -163,12 +163,8 @@ fn default_route_adapters() -> Result<Vec<Adapter>> {
     // Use the SDK field offset for alignment, then address the trailing rows
     // from the whole allocation. The binding declares Table as a one-row array.
     // RouteTable keeps the allocation live until all rows have been read.
-    let routes: &[MIB_IPFORWARD_ROW2] = unsafe {
-        std::slice::from_raw_parts(
-            table_ptr.cast::<u8>().add(row_offset).cast(),
-            count,
-        )
-    };
+    let routes: &[MIB_IPFORWARD_ROW2] =
+        unsafe { std::slice::from_raw_parts(table_ptr.cast::<u8>().add(row_offset).cast(), count) };
     for route in routes
         .iter()
         .filter(|route| route.DestinationPrefix.PrefixLength == 0 && !route.Loopback)

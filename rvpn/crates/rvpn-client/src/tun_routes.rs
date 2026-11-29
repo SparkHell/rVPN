@@ -141,6 +141,9 @@ impl Routes {
         })
     }
 
+    // Block decisions are enforced by Linux prohibit routes.
+    pub(crate) fn blocked(&self, _: Ipv4Addr) -> bool { false }
+
     pub fn activate(&mut self) -> Result<()> {
         // A dedicated table lets the kernel retain the original routes and lets
         // teardown delete only rVPN-owned state. A throw falls through to main.

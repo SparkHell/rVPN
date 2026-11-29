@@ -52,8 +52,7 @@ fn macos_elevation_command(exe: &Path, config: &Path, action: &str) -> Command {
 
 #[cfg(any(target_os = "macos", test))]
 fn foreground_requests_admin(config: &crate::config::ClientConfig) -> bool {
-    !config.tun.enabled
-        && config.dns_proxy.takes_over_system_dns()
+    (config.tun.enabled || config.dns_proxy.takes_over_system_dns())
         && config.dns_proxy.validate_system_dns(&config.tun).is_ok()
 }
 
@@ -77,7 +76,7 @@ pub fn authorize_foreground(config: &crate::config::ClientConfig) {
             return;
         }
     };
-    eprintln!("系统 DNS 接管需要管理员权限，正在通过 sudo 请求授权…");
+    eprintln!("当前网络模式需要管理员权限，正在通过 sudo 请求授权…");
     // Authenticate before replacing this process so refusing authorization
     // still leaves the normal foreground startup and Web UI available.
     // During the prompt, Ctrl-C cancels sudo instead of killing the client too.
@@ -1089,7 +1088,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
-    fn foreground_authorization_requires_a_valid_system_dns_opt_in() {
+    fn foreground_authorization_for_tun_or_valid_system_dns_takeover() {
         let mut config = crate::config::ClientConfig::default();
         assert!(!foreground_requests_admin(&config));
         config.dns_proxy.enabled = true;
@@ -1101,7 +1100,8 @@ mod tests {
         assert!(!foreground_requests_admin(&config));
         config.dns_proxy.nameservers = vec!["https://223.6.6.6/dns-query".into()];
         config.tun.enabled = true;
-        assert!(!foreground_requests_admin(&config));
+        config.dns_proxy.takeover_system_dns = false;
+        assert!(foreground_requests_admin(&config));
 
         let exe = Path::new("/opt/r vpn/rvpn");
         let mut command = macos_sudo(exe, true);

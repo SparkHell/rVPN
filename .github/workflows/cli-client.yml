@@ -149,6 +149,18 @@ jobs:
       - name: Test service commands and startup reporting
         run: "cargo test --profile ci-test --locked --package rvpn-client --lib service:: --timings"
 
+      - name: Stage signed Wintun and test Windows TUN routes
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'wintun-0.14.1.zip'
+          Invoke-WebRequest 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') { throw 'Wintun archive checksum mismatch' }
+          $unpacked = Join-Path $env:RUNNER_TEMP 'rvpn-wintun'
+          Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
+          Copy-Item "$unpacked/wintun/bin/amd64/wintun.dll" target/release/wintun.dll
+          Copy-Item "$unpacked/wintun/LICENSE.txt" target/release/Wintun-LICENSE.txt
+          Copy-Item target/release/wintun.dll target/ci-test/deps/wintun.dll
+          cargo test --profile ci-test --locked --package rvpn-client --lib tun_routes:: -- --include-ignored
+
       - name: Test automatic VPN server bypass
         run: cargo test --profile ci-test --locked --package rvpn-client --lib split_tunnel::endpoint_tests --timings
 
@@ -232,6 +244,8 @@ jobs:
           name: rvpn-client-windows-x86_64
           path: |
             rvpn/target/release/rvpn.exe
+            rvpn/target/release/wintun.dll
+            rvpn/target/release/Wintun-LICENSE.txt
             rvpn/target/release/rvpn.exe.sha256
             rvpn/target/release/client.toml.example
             rvpn/target/release/rules/
@@ -325,6 +339,13 @@ jobs:
           else
             cargo build --release --locked --package rvpn-client --package rvpn-server --bins --timings
           fi
+
+      - name: Test macOS utun packet exchange and route restoration
+        if: runner.os == 'macOS'
+        env:
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER: sudo -n
+          CARGO_TARGET_X86_64_APPLE_DARWIN_RUNNER: sudo -n
+        run: "cargo test --profile ci-test --locked --package rvpn-client --lib tun_routes:: -- --include-ignored"
 
       - name: Test configuration and relative paths
         run: cargo test --profile ci-test --locked --package rvpn-client --lib config::tests --timings
@@ -491,7 +512,7 @@ jobs:
               python3 scripts/check-release-linkage.py "${name#rvpn-*-}" "$dir/$binary"
               if [[ "$name" == rvpn-client-* ]]; then
                 [[ -s "$dir/rules/easylist.txt" && -s "$dir/rules/gfwlist.txt" ]]
-                (cd "$dir" && zip -q -r "${GITHUB_WORKSPACE}/dist/${name}.zip" "$binary" "${binary}.sha256" "$config" rules)
+                (cd "$dir" && zip -q -r "${GITHUB_WORKSPACE}/dist/${name}.zip" "$binary" "${binary}.sha256" "$config" rules wintun.dll Wintun-LICENSE.txt)
               else
                 (cd "$dir" && zip -q -j "${GITHUB_WORKSPACE}/dist/${name}.zip" "$binary" "${binary}.sha256" "$config")
               fi

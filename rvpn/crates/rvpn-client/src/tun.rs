@@ -25,39 +25,43 @@ pub struct TunDevice {
 impl TunDevice {
     /// Create a new TUN device with server-assigned IP
     pub fn create_with_ip(config: &TunConfig, ip_cidr: &str) -> Result<Self> {
+        Self::create_with_peer(config, ip_cidr, None)
+    }
+
+    pub(crate) fn create_with_peer(config: &TunConfig, ip_cidr: &str, peer: Option<std::net::Ipv4Addr>) -> Result<Self> {
         // Parse CIDR notation (e.g., "10.200.0.2/24") to get IP and netmask
         let (ip_addr, prefix_len) = parse_cidr(ip_cidr)
             .with_context(|| format!("Invalid IP address format: {}", ip_cidr))?;
 
         // Create the TUN device using tun-rs DeviceBuilder
-        let device = if let Some(ref name) = config.interface_name {
-            // Use specified interface name
-            info!("Creating TUN device '{}' with IP {}", name, ip_cidr);
-            {
-                let builder = tun_rs::DeviceBuilder::new()
-                    .name(name)
-                    .mtu(config.mtu)
-                    .layer(tun_rs::Layer::L3)
-                    .ipv4(ip_addr, prefix_len, None);
-                #[cfg(not(windows))]
-                let builder = builder.packet_information(false);
-                builder.build_sync()
-                    .with_context(|| format!("Failed to create TUN device '{}'", name))?
-            }
-        } else {
-            // Auto-assign interface name
-            info!("Creating TUN device with auto-assigned name");
-            {
-                let builder = tun_rs::DeviceBuilder::new()
-                    .mtu(config.mtu)
-                    .layer(tun_rs::Layer::L3)
-                    .ipv4(ip_addr, prefix_len, None);
-                #[cfg(not(windows))]
-                let builder = builder.packet_information(false);
-                builder.build_sync()
-                    .with_context(|| "Failed to create TUN device (auto-name)")?
-            }
+        let builder = tun_rs::DeviceBuilder::new()
+            .mtu(config.mtu)
+            .layer(tun_rs::Layer::L3)
+            .ipv4(ip_addr, prefix_len, peer);
+        #[cfg(target_os = "macos")]
+        let builder = builder.associate_route(false);
+        let builder = if let Some(name) = &config.interface_name { builder.name(name) } else { builder };
+        #[cfg(not(windows))]
+        let builder = builder.packet_information(false);
+        #[cfg(windows)]
+        let builder = {
+            // tun-rs may reopen an existing named adapter and replace its IPv4
+            // configuration. Each rVPN session must own its adapter.
+            use windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceAliasToLuid;
+            let name = config.interface_name.clone().unwrap_or_else(|| "rVPN".to_owned());
+            let alias: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            anyhow::ensure!(!name.contains('\0') && unsafe {
+                ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut Default::default())
+            } != 0, "Windows TUN interface name is invalid or already in use: {name}");
+            let dll = std::env::current_exe()?.with_file_name("wintun.dll");
+            anyhow::ensure!(dll.is_file(), "请将与 rvpn.exe 架构匹配的 wintun.dll 放在同一目录");
+            builder.name(&name).wintun_file(dll.to_str().context("Invalid Wintun DLL path")?.to_owned())
         };
+        let device = builder.build_sync();
+        #[cfg(windows)]
+        let device = device.context("Failed to create Wintun adapter. Run rvpn.exe as Administrator")?;
+        #[cfg(not(windows))]
+        let device = device.context("Failed to create TUN device")?;
 
         // Get actual device name (may differ from requested if auto-assigned)
         let device_name = device.name().unwrap_or_else(|_| "unknown".to_string());
@@ -82,12 +86,26 @@ impl TunDevice {
         self.device.as_ref().context("TUN device not initialized")?.name().context("Read TUN device name")
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn index(&self) -> Result<u32> {
+        Ok(self.device.as_ref().context("TUN device not initialized")?.if_index()?)
+    }
+
     /// Run the TUN device with graceful shutdown support
     /// Reads packets from TUN and sends them through the tunnel
     pub async fn run(
         &self,
         tunnel: Arc<RwLock<VpnTunnel>>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        self.run_filtered(tunnel, shutdown, |_| false).await
+    }
+
+    pub(crate) async fn run_filtered(
+        &self,
+        tunnel: Arc<RwLock<VpnTunnel>>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
+        blocked: impl Fn(std::net::Ipv4Addr) -> bool,
     ) -> Result<()> {
         let if_name = self.config.interface_name.as_deref().unwrap_or("(auto)");
         info!("Starting TUN device {}", if_name);
@@ -151,7 +169,11 @@ impl TunDevice {
                         Ok(n) if n > 0 => {
                             let packet = &tun_buffer[..n];
                             // Desktop TUN currently negotiates only an IPv4 address.
-                            if packet[0] >> 4 != 4 {
+                            if packet.len() < 20 || packet[0] >> 4 != 4 {
+                                continue;
+                            }
+                            let destination = std::net::Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+                            if blocked(destination) {
                                 continue;
                             }
                             trace!("Read {} bytes from TUN", n);
@@ -301,7 +323,7 @@ impl TunDevice {
 
     /// Read a packet from the TUN device
     #[allow(dead_code)]
-    async fn read_packet(&self) -> Result<Vec<u8>> {
+    pub(crate) async fn read_packet(&self) -> Result<Vec<u8>> {
         let device = self
             .device
             .as_ref()
@@ -319,7 +341,7 @@ impl TunDevice {
 
     /// Write a packet to the TUN device
     #[allow(dead_code)]
-    async fn write_packet(&self, packet: &[u8]) -> Result<()> {
+    pub(crate) async fn write_packet(&self, packet: &[u8]) -> Result<()> {
         let device = self
             .device
             .as_ref()

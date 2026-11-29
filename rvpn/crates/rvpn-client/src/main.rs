@@ -27,6 +27,11 @@ use rvpn_client::{async_main, config, server_link, service, Args, Commands};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> Result<ExitCode> {
+    #[cfg(any(windows, target_os = "macos"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--tun-dns-guard")) {
+        rvpn_client::tun_dns_guard::run_tun_dns_guard()?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut args = Args::parse();
     // Relative CLI input paths are anchored to the executable, independently
     // of the shell or service manager's working directory on all platforms.

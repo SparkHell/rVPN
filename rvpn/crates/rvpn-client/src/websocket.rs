@@ -107,13 +107,13 @@ pub(crate) fn set_server_bypass(split: &std::sync::Arc<crate::split_tunnel::Spli
     ENDPOINT_DNS.write().unwrap_or_else(|e| e.into_inner()).bypass = Some(std::sync::Arc::downgrade(split));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 type EndpointRouteHook = std::sync::Arc<dyn Fn(std::net::IpAddr) -> Result<()> + Send + Sync>;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 static ENDPOINT_ROUTE_HOOK: std::sync::Mutex<Option<EndpointRouteHook>> = std::sync::Mutex::new(None);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn set_endpoint_route_hook(hook: Option<EndpointRouteHook>) {
     *ENDPOINT_ROUTE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
 }
@@ -127,11 +127,11 @@ async fn remember_server_addresses(dns: &EndpointDns, host: &str, addresses: &[s
 
 #[cfg(not(target_os = "android"))]
 fn pin_endpoint_routes(addresses: &[std::net::SocketAddr]) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if let Some(hook) = ENDPOINT_ROUTE_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         for address in addresses { hook(address.ip())?; }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let _ = addresses;
     Ok(())
 }

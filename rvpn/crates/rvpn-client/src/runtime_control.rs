@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info};
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use tracing::warn;
 
 use crate::{
@@ -100,7 +100,7 @@ pub enum Commands {
     },
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 const MAX_RECONNECT_ATTEMPTS: u32 = 10;
 
 struct OnDrop<F: FnMut()>(F);
@@ -379,8 +379,10 @@ async fn start_ready(config: ClientConfig, allow_dns_failure: bool) -> Result<Wo
         crate::linux_dns::recover().context("Failed to recover system DNS")?;
         crate::tun_routes::recover().context("Failed to recover TUN routes")?;
     }
+    // Windows installs the first Wintun adapter and individual IP Helper routes.
+    let timeout = if cfg!(any(windows, target_os = "macos")) && config.tun.enabled { 120 } else { 15 };
     let mut worker = Worker::start(config, allow_dns_failure)?;
-    match tokio::time::timeout(Duration::from_secs(15), worker.wait_ready()).await {
+    match tokio::time::timeout(Duration::from_secs(timeout), worker.wait_ready()).await {
         Ok(Ok(dns_warning)) => {
             if let Some(warning) = &dns_warning {
                 eprintln!("{warning}");
@@ -764,15 +766,18 @@ async fn bind_dns_listener(address: SocketAddr) -> Result<tokio::net::UdpSocket>
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 async fn run_tun(_: ClientConfig, _: oneshot::Sender<Option<String>>) -> Result<()> {
-    anyhow::bail!("Managed desktop TUN routing and DNS currently require Linux")
+    anyhow::bail!("Managed desktop TUN routing and DNS currently require Windows, macOS or Linux")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 async fn run_tun(mut config: ClientConfig, ready: oneshot::Sender<Option<String>>) -> Result<()> {
     use crate::tun::TunDevice;
     use crate::tunnel::VpnTunnel;
+
+    #[cfg(target_os = "macos")]
+    anyhow::ensure!(unsafe { libc::geteuid() } == 0, "macOS TUN 需要管理员权限，请使用 sudo 启动 rvpn");
 
     anyhow::ensure!(config.extra_servers.is_empty() && config.routing.is_empty(),
         "Multi-server routing is supported only in proxy mode");
@@ -825,9 +830,27 @@ async fn run_tun(mut config: ClientConfig, ready: oneshot::Sender<Option<String>
                 };
                 let mut tun_config = config.tun.clone();
                 tun_config.mtu = tun_config.mtu.min(server_mtu);
+                #[cfg(any(windows, target_os = "macos"))]
+                let gateway = tunnel.read().await.gateway_ip.context("TUN server did not assign a gateway")?;
+                #[cfg(target_os = "macos")]
+                let device = TunDevice::create_with_peer(&tun_config, &format!("{virtual_ip}/32"), Some(gateway))?;
+                #[cfg(not(target_os = "macos"))]
                 let device = TunDevice::create_with_ip(&tun_config, &format!("{virtual_ip}/32"))?;
                 let (direct, forced, full_unknown) = split.ipv4_routes().await;
-                let mut routes = crate::tun_routes::Routes::new(&device.name()?, &tun_config.routes, direct, forced, full_unknown)?;
+                #[cfg(windows)]
+                let interface = {
+                    let index = device.index()?;
+                    crate::tun_routes::wait_for_address(index, virtual_ip).await?;
+                    (index, gateway)
+                };
+                #[cfg(target_os = "macos")]
+                let interface = (device.index()?, gateway);
+                #[cfg(target_os = "linux")]
+                let interface = &device.name()?[..];
+                let mut routes = crate::tun_routes::Routes::new(interface, &tun_config.routes, direct, forced, full_unknown)?;
+                // Keep the macOS point-to-point peer reachable on its kernel host route.
+                #[cfg(target_os = "macos")]
+                routes.pin(gateway.into())?;
                 for address in split.server_ipv4_exceptions().await.into_iter().chain(upstream_ips.iter().copied()) {
                     routes.pin(address)?;
                 }
@@ -840,11 +863,15 @@ async fn run_tun(mut config: ClientConfig, ready: oneshot::Sender<Option<String>
                 })));
                 let _hook = OnDrop::new(|| crate::websocket::set_endpoint_route_hook(None));
                 dns.set_tun_routes(&routes);
+                #[cfg(target_os = "linux")]
                 let fallback_dns = if config.dns_proxy.nameservers.is_empty() {
                     &tun_config.dns_servers
                 } else {
                     &config.dns_proxy.nameservers
                 };
+                #[cfg(any(windows, target_os = "macos"))]
+                let _dns = config.dns_proxy.takes_over_system_dns().then(crate::tun_dns_guard::TunDnsGuard::start).transpose()?;
+                #[cfg(target_os = "linux")]
                 let _dns = crate::linux_dns::SystemDns::install(
                     listen,
                     config.dns_proxy.takes_over_system_dns(),
@@ -858,7 +885,7 @@ async fn run_tun(mut config: ClientConfig, ready: oneshot::Sender<Option<String>
                 }
                 let (_shutdown, shutdown) = watch::channel(false);
                 tokio::select! {
-                    result = device.run(tunnel, shutdown) => result,
+                    result = device.run_filtered(tunnel, shutdown, |ip| routes.blocked(ip)) => result,
                     result = routes.expire() => result.context("TUN DNS route expiry failed"),
                 }
             }.await;

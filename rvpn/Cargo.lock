@@ -2695,6 +2695,7 @@ dependencies = [
  "parking_lot",
  "rand 0.8.8",
  "rcgen",
+ "route_manager",
  "rustls",
  "rvpn-core",
  "rvpn-logging",

@@ -13,6 +13,8 @@ pub mod dns;
 pub mod dns_proxy;
 #[cfg(windows)]
 pub mod windows_dns;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod tun_dns_guard;
 #[cfg(any(target_os = "macos", test))]
 pub mod macos_dns;
 #[cfg(target_os = "linux")]
@@ -41,6 +43,9 @@ pub mod tls_fingerprint_stub;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod tun;
 #[cfg(target_os = "linux")]
+pub mod tun_routes;
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "desktop_tun_routes.rs"]
 pub mod tun_routes;
 #[cfg(not(target_os = "android"))]
 pub mod tunnel;

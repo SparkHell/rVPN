@@ -87,7 +87,7 @@ pub struct DnsProxy {
     identity_key: Arc<IdentityKey>,
     server_bundle: Arc<X3DHPublicBundle>,
     split_tunnel: Arc<SplitTunnel>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     tun_routes: std::sync::RwLock<Option<std::sync::Weak<crate::tun_routes::Routes>>>,
     next_id: AtomicU64,
     /// DNS resolver with caching for both local and tunnel responses
@@ -149,7 +149,7 @@ impl DnsProxy {
             identity_key,
             server_bundle,
             split_tunnel,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             tun_routes: std::sync::RwLock::new(None),
             next_id: AtomicU64::new(1),
             dns_resolver,
@@ -161,12 +161,12 @@ impl DnsProxy {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub fn prepare_for_tun(&self) {
         *self.tun_routes.write().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Weak::new());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub fn set_tun_routes(&self, routes: &Arc<crate::tun_routes::Routes>) {
         *self.tun_routes.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(routes));
     }
@@ -242,7 +242,7 @@ impl DnsProxy {
             let server_hosts_clone = Arc::clone(&self.server_hosts);
             let custom_hosts = Arc::clone(&self.custom_hosts);
             let doh_hosts = Arc::clone(&self.doh_hosts);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             let tun_owner = Arc::clone(self);
             tokio::spawn(async move {
                 let _permit = permit;
@@ -405,9 +405,9 @@ impl DnsProxy {
                                     }
                                 }
                             }};
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                             let tun_routes = tun_owner.tun_routes.read().unwrap_or_else(|e| e.into_inner()).clone();
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                             let wire = if let Some(weak) = tun_routes {
                                 let endpoint = is_doh_host || is_server_host;
                                 if let Some(routes) = weak.upgrade() {
@@ -783,7 +783,7 @@ async fn dns_handshake(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 async fn prepare_tun_answer(
     routes: &crate::tun_routes::Routes,

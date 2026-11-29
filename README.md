@@ -518,8 +518,8 @@ apply can succeed even when DNS setup fails. The terminal, service startup
 report and Web UI identify the DNS error. If port 53 is in use, free the
 port for system takeover or turn off takeover and use an available unprivileged
 port such as `127.0.0.1:1053` for local DNS. On macOS, running `./rvpn` in a
-terminal requests `sudo` authorization when the saved configuration has system
-DNS takeover enabled. If you decline, the client continues with user privileges.
+terminal requests `sudo` authorization when the saved configuration enables TUN
+or system DNS takeover. If you decline, the client continues with user privileges.
 If you first enable takeover from an unprivileged Web UI session, save the
 configuration and run `./rvpn` again to request authorization.
 
@@ -528,9 +528,9 @@ When systemd-resolved is active, it also uses `resolvectl` to update and
 restore per-link DNS servers. Linux TUN keeps its existing IPv4 resolver
 management when dual-stack takeover is off.
 
-### Desktop TUN on Linux
+### Desktop TUN on Windows, macOS and Linux
 
-The Linux desktop client manages IPv4 system routes and keeps the local DNS
+The desktop clients manage IPv4 system routes and keep the local DNS
 proxy running in TUN mode. Keep `[dns_proxy].enabled = true` and bind it to an
 IPv4 loopback address on port 53 (for example, `127.0.0.1:53`). Keep the
 desired upstreams in `[dns_proxy].nameservers`. The client uses
@@ -547,6 +547,20 @@ routing. The three RFC 1918 ranges, link-local and multicast addresses, and
 VPN transport endpoints stay on the physical network. Desktop TUN has no
 IPv6 data plane. IPv6 routes remain managed by the operating system. Domain
 routing relies on DNS queries reaching rVPN.
+
+On macOS, start the CLI with `sudo ./rvpn -c client.toml` when switching to TUN
+from the Web UI. Leave `[tun].interface_name` unset to let macOS assign a free
+`utunN`. The client configures the point-to-point peer from the server handshake.
+Enable `[dns_proxy].takeover_system_dns` for system-wide domain routing, or direct
+DNS clients to the configured loopback listener on port 53.
+
+On Windows, run the client as Administrator. The Windows x86_64 release archive
+includes the signed Wintun DLL. For a local build, put the matching architecture
+of `wintun.dll` beside `rvpn.exe`. Set `[dns_proxy].takeover_system_dns = true`
+to send system DNS through rVPN. With takeover disabled, configure DNS clients
+to use the local proxy on port 53 for domain routing. Only the Wintun interface
+receives rVPN capture routes. Windows selects the physical route for bypassed
+addresses and VPN endpoints.
 
 Linux servers enable `[server.tun]` by default. Choose a virtual subnet that
 does not overlap either network, and enable kernel IPv4 forwarding. With
@@ -618,8 +632,8 @@ The workflow runs on relevant pushes, pull requests, and manual dispatch. After
 all platform jobs pass on `main`, it publishes separate client and server
 archives plus `SHA256SUMS.txt`, replacing the fixed `nightly` prerelease. It also rebuilds
 and publishes nightly at 02:00 UTC even when no source files changed.
-Windows TUN mode requires a compatible TUN driver and elevated privileges;
-the workflow checks CLI startup, not a live VPN connection. The server's
+Windows CI checks Wintun interface creation, split routes and route cleanup
+using a documentation subnet. The server's
 automatic TUN route setup currently uses Linux `ip` commands, so server TUN
 mode also needs platform-specific routing work outside Linux.
 
