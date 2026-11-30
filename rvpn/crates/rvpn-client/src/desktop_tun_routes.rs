@@ -79,6 +79,34 @@ enum Bound128 {
     End,
 }
 
+fn summarize_v6_range(mut first: u128, last: u128) -> Vec<Net6> {
+    let mut out = Vec::new();
+    while first <= last {
+        let mut host_bits = first.trailing_zeros();
+        while host_bits > 0 {
+            let max_end = if host_bits == 128 {
+                u128::MAX
+            } else {
+                first.saturating_add((1u128 << host_bits) - 1)
+            };
+            if max_end <= last {
+                break;
+            }
+            host_bits -= 1;
+        }
+        let prefix = (128 - host_bits) as u8;
+        out.push(Net6::new(first.into(), prefix).expect("aligned IPv6 prefix"));
+        if host_bits == 128 {
+            break;
+        }
+        let Some(next) = first.checked_add(1u128 << host_bits) else {
+            break;
+        };
+        first = next;
+    }
+    out
+}
+
 // Sweep all IPv6 prefix boundaries once, using Bound128::End for 2^128.
 fn capture_policy_v6(
     selected: &[Net6],
@@ -126,7 +154,7 @@ fn capture_policy_v6(
                 Bound128::Addr(addr) => addr - 1,
                 Bound128::End => u128::MAX,
             };
-            result.extend(Net6::summarize_address_range(first.into(), last.into()));
+            result.extend(summarize_v6_range(first, last));
         }
     }
     result
