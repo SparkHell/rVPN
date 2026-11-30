@@ -1,8 +1,12 @@
 //! Check the server network namespace before assigning the TUN address.
-use std::{net::Ipv4Addr, path::Path, process::Command};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    path::Path,
+    process::Command,
+};
 
 use anyhow::{ensure, Context, Result};
-use ip_network::Ipv4Network;
+use ip_network::{Ipv4Network, Ipv6Network};
 use serde::Deserialize;
 
 use rvpn_server::config::TunNetworkConfig;
@@ -10,6 +14,11 @@ use rvpn_server::config::TunNetworkConfig;
 pub fn subnet(value: &str) -> Result<Ipv4Network> {
     let (addr, prefix) = value.split_once('/').unwrap_or((value, "32"));
     Ok(Ipv4Network::new_truncate(addr.parse()?, prefix.parse()?)?)
+}
+
+pub fn subnet_v6(value: &str) -> Result<Ipv6Network> {
+    let (addr, prefix) = value.split_once('/').unwrap_or((value, "128"));
+    Ok(Ipv6Network::new_truncate(addr.parse()?, prefix.parse()?)?)
 }
 
 fn output(program: &str, args: &[&str]) -> Result<Vec<u8>> {
@@ -41,6 +50,15 @@ fn check_range(requested: Ipv4Network, existing: Ipv4Network, owner: &str) -> Re
     Ok(())
 }
 
+fn check_range_v6(requested: Ipv6Network, existing: Ipv6Network, owner: &str) -> Result<()> {
+    ensure!(
+        !(requested.contains(existing.network_address())
+            || existing.contains(requested.network_address())),
+        "TUN IPv6 subnet {requested} overlaps {existing} ({owner})"
+    );
+    Ok(())
+}
+
 pub fn has_connected_route(network: &str, device: &str) -> Result<bool> {
     let routes: Vec<Route> = serde_json::from_slice(&output(
         "ip",
@@ -54,8 +72,20 @@ pub fn has_connected_route(network: &str, device: &str) -> Result<bool> {
             .all(|r| r.dev.as_deref() == Some(device) && r.scope.as_deref() == Some("link")))
 }
 
+pub fn has_connected_route_v6(network: &str, device: &str) -> Result<bool> {
+    let routes: Vec<Route> = serde_json::from_slice(&output(
+        "ip",
+        &[
+            "-j", "-6", "route", "show", "table", "main", "exact", network,
+        ],
+    )?)?;
+    Ok(!routes.is_empty()
+        && routes.iter().all(|r| r.dev.as_deref() == Some(device)))
+}
+
 pub fn check(config: &TunNetworkConfig) -> Result<()> {
     let requested = subnet(&config.tun_ip)?;
+    let requested_v6 = config.tun_ipv6.as_deref().map(subnet_v6).transpose()?;
     #[derive(Deserialize)]
     struct Interface {
         ifname: String,
@@ -98,6 +128,47 @@ pub fn check(config: &TunNetworkConfig) -> Result<()> {
             )?,
         }
     }
+    if let Some(req_v6) = requested_v6 {
+        #[derive(Deserialize)]
+        struct InterfaceV6 {
+            ifname: String,
+            addr_info: Vec<AddressV6>,
+        }
+        #[derive(Deserialize)]
+        struct AddressV6 {
+            local: Ipv6Addr,
+            prefixlen: u8,
+        }
+        let interfaces_v6: Vec<InterfaceV6> =
+            serde_json::from_slice(&output("ip", &["-j", "-6", "addr", "show"])?)?;
+        for iface in interfaces_v6 {
+            for addr in iface.addr_info {
+                check_range_v6(
+                    req_v6,
+                    Ipv6Network::new_truncate(addr.local, addr.prefixlen)?,
+                    &iface.ifname,
+                )?;
+            }
+        }
+        let routes_v6: Vec<Route> = serde_json::from_slice(&output(
+            "ip",
+            &["-j", "-6", "route", "show", "table", "all"],
+        )?)?;
+        for route in routes_v6 {
+            match route.dst.as_deref() {
+                None | Some("default" | "::/0") => (),
+                Some(dst) => {
+                    if let Ok(existing) = subnet_v6(dst) {
+                        check_range_v6(
+                            req_v6,
+                            existing,
+                            route.dev.as_deref().unwrap_or("routing table"),
+                        )?;
+                    }
+                }
+            }
+        }
+    }
     // IPAM may reserve subnets even when no bridge route is visible yet.
     if Path::new("/var/run/docker.sock").try_exists()? {
         let socket = "unix:///var/run/docker.sock";
@@ -118,6 +189,8 @@ pub fn check(config: &TunNetworkConfig) -> Result<()> {
                     for cidr in pools.iter().filter_map(|p| p["Subnet"].as_str()) {
                         if !cidr.contains(':') {
                             check_range(requested, subnet(cidr)?, &format!("Docker {name}"))?;
+                        } else if let Some(req_v6) = requested_v6 {
+                            check_range_v6(req_v6, subnet_v6(cidr)?, &format!("Docker {name}"))?;
                         }
                     }
                 }

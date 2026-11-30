@@ -481,7 +481,10 @@ def deploy(args):
         run("apt-get", "update")
         run("apt-get", "install", "-y", "iproute2", "iptables")
         forwarding = Path("/etc/sysctl.d/90-rvpn-forwarding.conf")
-        write(forwarding, "net.ipv4.ip_forward = 1\n")
+        forwarding_cfg = "net.ipv4.ip_forward = 1\n"
+        if Path("/proc/sys/net/ipv6/conf/all/forwarding").exists():
+            forwarding_cfg += "net.ipv6.conf.all.forwarding = 1\n"
+        write(forwarding, forwarding_cfg)
         run("sysctl", "-p", str(forwarding))
     install_dependencies(has_caddy)
     if not STATE.exists():

@@ -52,15 +52,19 @@ struct LeaseEntry {
 struct IpPool {
     /// Lease duration
     lease_duration: Duration,
-    /// Available IP addresses (excludes gateway and reserved)
+    /// IPv4 gateway address (base for deterministic IPv6 pairing)
+    v4_gateway: std::net::Ipv4Addr,
+    /// Optional IPv6 gateway address (paired 1:1 with IPv4 leases by offset)
+    v6_gateway: Option<std::net::Ipv6Addr>,
+    /// Available IPv4 addresses (excludes gateway and reserved)
     available: std::sync::Mutex<Vec<IpAddr>>,
-    /// Currently allocated leases (IP -> LeaseEntry)
+    /// Currently allocated leases (IPv4 -> LeaseEntry)
     allocated: std::sync::Mutex<HashMap<IpAddr, LeaseEntry>>,
 }
 
 impl IpPool {
-    /// Create a new IP pool from CIDR notation
-    fn new(network: &str, lease_duration: Duration) -> Result<Self> {
+    /// Create a new IP pool from IPv4 CIDR notation and optional IPv6 CIDR notation
+    fn new(network: &str, network_v6: Option<&str>, lease_duration: Duration) -> Result<Self> {
         let (gateway_ip, prefix) = parse_cidr(network)?;
 
         if prefix < 24 {
@@ -71,6 +75,24 @@ impl IpPool {
         // For /24, we have 256 IPs total: .0 (network), .1 (gateway), .2-.254 (usable), .255 (broadcast)
         let host_bits = 32 - prefix as u32;
         let total_hosts = (1u32 << host_bits) as usize;
+
+        let v6_gateway = if let Some(cidr_v6) = network_v6 {
+            let (gw6, prefix6) = parse_cidr_v6(cidr_v6)?;
+            let net6 = ip_network::Ipv6Network::new_truncate(gw6, prefix6)
+                .with_context(|| format!("Invalid IPv6 TUN subnet: {}", cidr_v6))?;
+            let max_end = u128::from(gw6)
+                .checked_add(total_hosts as u128)
+                .ok_or_else(|| anyhow::anyhow!("IPv6 TUN address overflows address space"))?;
+            anyhow::ensure!(
+                max_end <= u128::from(net6.last_address()),
+                "IPv6 TUN subnet {} does not have enough host addresses after gateway {}",
+                cidr_v6,
+                gw6
+            );
+            Some(gw6)
+        } else {
+            None
+        };
 
         // Start from .2 (after gateway) to leave room for static routes
         // Gateway is .1, first usable is .2
@@ -95,9 +117,36 @@ impl IpPool {
 
         Ok(Self {
             lease_duration,
+            v4_gateway: gateway_ip,
+            v6_gateway,
             available: std::sync::Mutex::new(available),
             allocated: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Derive the paired IPv6 address for a leased IPv4 address.
+    fn paired_v6(&self, v4: IpAddr) -> Option<IpAddr> {
+        let (IpAddr::V4(v4), Some(gw6)) = (v4, self.v6_gateway) else {
+            return None;
+        };
+        let offset = u32::from(v4).checked_sub(u32::from(self.v4_gateway))?;
+        Some(IpAddr::V6(std::net::Ipv6Addr::from(
+            u128::from(gw6) + offset as u128,
+        )))
+    }
+
+    /// Map either a leased IPv4 or its paired IPv6 back to the primary IPv4 lease key.
+    fn lease_key(&self, ip: IpAddr) -> Option<IpAddr> {
+        match ip {
+            IpAddr::V4(_) => Some(ip),
+            IpAddr::V6(v6) => {
+                let gw6 = self.v6_gateway?;
+                let offset = u128::from(v6).checked_sub(u128::from(gw6))?;
+                let offset = u32::try_from(offset).ok()?;
+                let v4 = u32::from(self.v4_gateway).checked_add(offset)?;
+                Some(IpAddr::V4(std::net::Ipv4Addr::from(v4)))
+            }
+        }
     }
 
     /// Allocate an IP address for a client
@@ -214,11 +263,38 @@ fn parse_cidr(cidr: &str) -> Result<(std::net::Ipv4Addr, u8)> {
     Ok((ip, prefix))
 }
 
+/// Parse IPv6 CIDR notation (e.g., "fd00:200::1/64") into IPv6 address and prefix length
+pub(crate) fn parse_cidr_v6(cidr: &str) -> Result<(std::net::Ipv6Addr, u8)> {
+    let parts: Vec<&str> = cidr.split('/').collect();
+    if parts.len() != 2 {
+        anyhow::bail!("Invalid IPv6 CIDR format: expected 'ip/prefix'");
+    }
+
+    let ip: std::net::Ipv6Addr = parts[0]
+        .parse()
+        .with_context(|| format!("Invalid IPv6 address: {}", parts[0]))?;
+
+    let prefix: u8 = parts[1]
+        .parse()
+        .with_context(|| format!("Invalid IPv6 prefix length: {}", parts[1]))?;
+
+    if prefix > 120 {
+        anyhow::bail!("IPv6 TUN prefix length must be <= 120, got /{}", prefix);
+    }
+
+    Ok((ip, prefix))
+}
+
 impl TunServer {
     /// Create a new TUN server
     pub fn new(config: &TunNetworkConfig) -> Result<Self> {
         // Initialize IP pool with /24 network (256 IPs total, gateway at .1, pool starts at .2)
-        let ip_pool = IpPool::new(&config.tun_ip, Duration::from_secs(3600))?;
+        // and optional paired IPv6 subnet.
+        let ip_pool = IpPool::new(
+            &config.tun_ip,
+            config.tun_ipv6.as_deref(),
+            Duration::from_secs(3600),
+        )?;
 
         Ok(Self {
             config: config.clone(),
@@ -250,6 +326,13 @@ impl TunServer {
             .mtu(self.config.mtu)
             .layer(tun_rs::Layer::L3) // TUN is L3 (IP packets)
             .ipv4(ip_addr, prefix_len, None);
+        let builder = if let Some(ref tun_ipv6) = self.config.tun_ipv6 {
+            let (v6_addr, v6_prefix) = parse_cidr_v6(tun_ipv6)
+                .with_context(|| format!("Invalid TUN IPv6: {}", tun_ipv6))?;
+            builder.ipv6(v6_addr, v6_prefix)
+        } else {
+            builder
+        };
         #[cfg(not(windows))]
         let builder = builder.packet_information(false);
         let device = builder
@@ -272,8 +355,8 @@ impl TunServer {
         self.shutdown_tx = Some(shutdown_tx.clone());
 
         info!(
-            "TUN interface {} created with IP {}/{}, MTU {}",
-            self.config.interface_name, ip_addr, prefix_len, self.config.mtu
+            "TUN interface {} created with IPv4 {}/{}, IPv6 {:?}, MTU {}",
+            self.config.interface_name, ip_addr, prefix_len, self.config.tun_ipv6, self.config.mtu
         );
 
         // Spawn the read loop as a background task
@@ -333,7 +416,9 @@ impl TunServer {
         // the real guard against the reconnect race).
         let pool_client_id = {
             let allocated = self.ip_pool.allocated.lock().unwrap();
-            allocated.get(&client_ip).map(|e| e.client_id.clone())
+            self.ip_pool
+                .lease_key(client_ip)
+                .and_then(|key| allocated.get(&key).map(|e| e.client_id.clone()))
         };
 
         if let Some(owner) = pool_client_id {
@@ -371,16 +456,23 @@ impl TunServer {
         Ok(())
     }
 
-    /// Allocate an IP address for a client
+    /// Allocate an IPv4 address for a client
     #[allow(dead_code)]
     pub async fn allocate_ip(&self, client_id: &str) -> Result<IpAddr> {
+        let (v4, _) = self.allocate_ips(client_id).await?;
+        Ok(v4)
+    }
+
+    /// Allocate a paired (IPv4, optional IPv6) address tuple for a client
+    pub async fn allocate_ips(&self, client_id: &str) -> Result<(IpAddr, Option<IpAddr>)> {
         // First reclaim expired leases that have no active session
         self.reclaim_expired_leases().await;
 
         match self.ip_pool.allocate(client_id) {
-            Some(ip) => {
-                info!("Allocated IP {} to client {}", ip, client_id);
-                Ok(ip)
+            Some(v4) => {
+                let v6 = self.ip_pool.paired_v6(v4);
+                info!("Allocated IP {} (IPv6 {:?}) to client {}", v4, v6, client_id);
+                Ok((v4, v6))
             }
             None => Err(anyhow::anyhow!("No available IPs in pool")),
         }
@@ -406,7 +498,13 @@ impl TunServer {
     #[allow(dead_code)]
     pub async fn reclaim_expired_leases(&self) -> usize {
         let senders = self.client_senders.read().await;
-        let count = self.ip_pool.reclaim_expired(|ip| senders.contains_key(ip));
+        let count = self.ip_pool.reclaim_expired(|ip| {
+            senders.contains_key(ip)
+                || self
+                    .ip_pool
+                    .paired_v6(*ip)
+                    .is_some_and(|v6| senders.contains_key(&v6))
+        });
         if count > 0 {
             info!("Reclaimed {} expired IP leases", count);
         }
@@ -415,12 +513,35 @@ impl TunServer {
 
     /// Write packet to TUN interface (for sending to kernel/network)
     pub async fn write_to_tun(&self, packet: &[u8]) -> Result<()> {
-        // Only IPv4 is negotiated. Apply raw-packet isolation independently of
-        // host NAT settings and user-space proxy exceptions.
-        anyhow::ensure!(packet.len() >= 20 && packet[0] >> 4 == 4, "Expected an IPv4 TUN packet");
-        let destination = std::net::Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-        anyhow::ensure!(!crate::handler::should_block_address(&destination.into(), &[]),
-            "TUN destination is private or reserved");
+        // Apply raw-packet isolation independently of host NAT settings and
+        // user-space proxy exceptions.
+        anyhow::ensure!(!packet.is_empty(), "Empty TUN packet");
+        let version = packet[0] >> 4;
+        let destination: IpAddr = match version {
+            4 => {
+                anyhow::ensure!(packet.len() >= 20, "Truncated IPv4 TUN packet");
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    packet[16], packet[17], packet[18], packet[19],
+                ))
+            }
+            6 => {
+                anyhow::ensure!(
+                    self.config.tun_ipv6.is_some(),
+                    "IPv6 TUN is not enabled on this server"
+                );
+                anyhow::ensure!(packet.len() >= 40, "Truncated IPv6 TUN packet");
+                let octets: [u8; 16] = packet[24..40]
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("Invalid IPv6 destination slice"))?;
+                IpAddr::V6(std::net::Ipv6Addr::from(octets))
+            }
+            other => anyhow::bail!("Unsupported IP version in TUN packet: {}", other),
+        };
+        anyhow::ensure!(
+            !crate::handler::should_block_address(&destination, &[]),
+            "TUN destination {} is private or reserved",
+            destination
+        );
         let device = self
             .device
             .as_ref()
@@ -531,7 +652,7 @@ impl TunServer {
         Ok(())
     }
 
-    /// Parse destination IP from an IP packet
+    /// Parse destination IP from an IP packet (IPv4 or IPv6)
     fn parse_destination_ip(packet: &[u8]) -> Option<IpAddr> {
         if packet.len() < 20 {
             return None;
@@ -544,8 +665,12 @@ impl TunServer {
                 packet[16], packet[17], packet[18], packet[19],
             ));
             Some(ip)
+        } else if version == 6 && packet.len() >= 40 {
+            // IPv6: destination IP is at bytes 24-39
+            let octets: [u8; 16] = packet[24..40].try_into().ok()?;
+            Some(IpAddr::V6(std::net::Ipv6Addr::from(octets)))
         } else {
-            None // IPv6 not supported yet
+            None
         }
     }
 }
@@ -559,6 +684,7 @@ mod tests {
         TunNetworkConfig {
             enabled: true,
             tun_ip: "10.200.0.1/24".to_string(),
+            tun_ipv6: None,
             mtu: 1420,
             interface_name: "tun-test".to_string(),
             proxy_allow_cidrs: vec![],
@@ -615,7 +741,7 @@ mod tests {
     #[tokio::test]
     async fn reclaim_expires_idle_leases_but_extends_active() {
         // Zero-duration lease: everything is immediately expired.
-        let pool = IpPool::new("10.200.0.1/24", Duration::from_secs(0)).unwrap();
+        let pool = IpPool::new("10.200.0.1/24", None, Duration::from_secs(0)).unwrap();
         let active_ip = pool.allocate("ik:active").unwrap();
         let idle_ip = pool.allocate("ik:idle").unwrap();
 
@@ -632,5 +758,29 @@ mod tests {
             recycled, idle_ip,
             "reclaimed IP returns to the available pool"
         );
+    }
+
+    #[tokio::test]
+    async fn paired_ipv6_allocation_and_packet_parsing() {
+        let mut cfg = test_config();
+        cfg.tun_ipv6 = Some("fd00:200::1/64".to_string());
+        let ts = TunServer::new(&cfg).unwrap();
+
+        let (v4_a, v6_a) = ts.allocate_ips("ik:alice").await.unwrap();
+        let (v4_a2, v6_a2) = ts.allocate_ips("ik:alice").await.unwrap();
+        assert_eq!(v4_a, v4_a2);
+        assert_eq!(v6_a, v6_a2);
+        let v6_a = v6_a.expect("IPv6 must be allocated when tun_ipv6 is configured");
+
+        let (v4_b, v6_b) = ts.allocate_ips("ik:bob").await.unwrap();
+        assert_ne!(v4_a, v4_b);
+        assert_ne!(Some(v6_a), v6_b);
+
+        // Verify IPv6 destination IP parsing from a minimal 40-byte IPv6 header.
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x60;
+        let IpAddr::V6(dst6) = v6_a else { panic!("expected IPv6") };
+        pkt[24..40].copy_from_slice(&dst6.octets());
+        assert_eq!(TunServer::parse_destination_ip(&pkt), Some(v6_a));
     }
 }

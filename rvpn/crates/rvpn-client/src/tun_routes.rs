@@ -14,12 +14,20 @@ use rvpn_split_tunnel::RoutingDecision;
 
 const TABLE: &str = "25381";
 const PRIORITY: &str = "10000";
-const LAN: [&str; 5] = [
+const LAN_V4: [&str; 5] = [
     "10.0.0.0/8",
     "172.16.0.0/12",
     "192.168.0.0/16",
     "169.254.0.0/16",
     "224.0.0.0/4",
+];
+const LAN_V6: [&str; 6] = [
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+    "::ffff:0:0/96",
 ];
 
 fn ip(args: &[&str]) -> Result<String> {
@@ -40,8 +48,34 @@ pub fn private(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_multicast()
 }
 
+pub fn private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => private(v4),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || v6.is_unique_local()
+        }
+    }
+}
+
 fn covers(outer: IpNetwork, inner: IpNetwork) -> bool {
-    outer.netmask() <= inner.netmask() && outer.contains(inner.network_address())
+    outer.is_ipv4() == inner.is_ipv4()
+        && outer.netmask() <= inner.netmask()
+        && outer.contains(inner.network_address())
+}
+
+fn host_cidr(address: IpAddr) -> String {
+    match address {
+        IpAddr::V4(v4) => format!("{v4}/32"),
+        IpAddr::V6(v6) => format!("{v6}/128"),
+    }
+}
+
+fn family_flag(address: IpAddr) -> &'static str {
+    if address.is_ipv4() { "-4" } else { "-6" }
 }
 
 fn preferred_route(
@@ -57,9 +91,9 @@ fn preferred_route(
 }
 
 struct State {
-    endpoints: HashSet<Ipv4Addr>,
-    leases: HashMap<Ipv4Addr, HashMap<String, (RoutingDecision, Instant)>>,
-    installed: HashMap<Ipv4Addr, RoutingDecision>,
+    endpoints: HashSet<IpAddr>,
+    leases: HashMap<IpAddr, HashMap<String, (RoutingDecision, Instant)>>,
+    installed: HashMap<IpAddr, RoutingDecision>,
 }
 
 pub struct Routes {
@@ -68,6 +102,7 @@ pub struct Routes {
     direct: Vec<IpNetwork>,
     forced: Vec<IpNetwork>,
     full_unknown: bool,
+    has_v6: bool,
     active: bool,
     marker: PathBuf,
     _lock: fslock::LockFile,
@@ -87,12 +122,10 @@ impl Routes {
             .map(|route| route.parse())
             .collect::<Result<_, _>>()?;
         ensure!(
-            !selected.is_empty()
-                && selected
-                    .iter()
-                    .all(|network| matches!(network, IpNetwork::V4(_))),
-            "Desktop TUN requires at least one IPv4 route; IPv6 TUN is unavailable"
+            selected.iter().any(|network| matches!(network, IpNetwork::V4(_))),
+            "Desktop TUN requires at least one IPv4 route"
         );
+        let has_v6 = selected.iter().any(|network| matches!(network, IpNetwork::V6(_)));
         ensure!(
             device
                 .bytes()
@@ -104,21 +137,23 @@ impl Routes {
             lock.try_lock()?,
             "Another rVPN session is managing TUN routes"
         );
-        let rules = ip(&["-4", "rule", "show"])?;
-        ensure!(
-            !rules
-                .lines()
-                .any(|line| line.starts_with(&format!("{PRIORITY}:"))
-                    || line.split_whitespace().any(|word| word == TABLE)),
-            "TUN routing table or priority already in use"
-        );
-        let existing = Command::new("ip")
-            .args(["-4", "route", "show", "table", TABLE])
-            .output()?;
-        ensure!(
-            existing.stdout.is_empty(),
-            "TUN routing table already contains routes"
-        );
+        for flag in if has_v6 { &["-4", "-6"][..] } else { &["-4"][..] } {
+            let rules = ip(&[flag, "rule", "show"])?;
+            ensure!(
+                !rules
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{PRIORITY}:"))
+                        || line.split_whitespace().any(|word| word == TABLE)),
+                "TUN routing table or priority already in use ({flag})"
+            );
+            let existing = Command::new("ip")
+                .args([flag, "route", "show", "table", TABLE])
+                .output()?;
+            ensure!(
+                existing.stdout.is_empty(),
+                "TUN routing table already contains routes ({flag})"
+            );
+        }
         let marker = route_marker()?;
         std::fs::OpenOptions::new()
             .write(true)
@@ -131,6 +166,7 @@ impl Routes {
             direct,
             forced,
             full_unknown,
+            has_v6,
             active: false,
             _lock: lock,
             state: Mutex::new(State {
@@ -141,16 +177,21 @@ impl Routes {
         })
     }
 
-    // Block decisions are enforced by Linux prohibit routes.
-    pub(crate) fn blocked(&self, _: Ipv4Addr) -> bool { false }
+    pub fn ipv6_enabled(&self) -> bool {
+        self.has_v6
+    }
 
-    pub fn activate(&mut self) -> Result<()> {
-        // A dedicated table lets the kernel retain the original routes and lets
-        // teardown delete only rVPN-owned state. A throw falls through to main.
+    // Block decisions are enforced by Linux prohibit routes.
+    pub(crate) fn blocked(&self, _: IpAddr) -> bool { false }
+
+    fn build_family_batch(&self, ipv6: bool, endpoints: &HashSet<IpAddr>) -> String {
         let mut routes = String::new();
-        let lan: Vec<IpNetwork> = LAN.iter().map(|cidr| cidr.parse().unwrap()).collect();
+        let lan_list: &[&str] = if ipv6 { &LAN_V6 } else { &LAN_V4 };
+        let lan: Vec<IpNetwork> = lan_list.iter().map(|cidr| cidr.parse().unwrap()).collect();
+        let matches_family = |net: &&IpNetwork| net.is_ipv6() == ipv6;
+
         if self.full_unknown {
-            for scope in &self.selected {
+            for scope in self.selected.iter().filter(matches_family) {
                 if lan.iter().any(|network| covers(*network, *scope)) {
                     continue;
                 }
@@ -160,13 +201,18 @@ impl Routes {
                 ));
             }
         }
-        for bypass in &self.direct {
-            if !self.forced.iter().any(|forced| covers(*forced, *bypass)) {
+        for bypass in self.direct.iter().filter(matches_family) {
+            if !self
+                .forced
+                .iter()
+                .filter(matches_family)
+                .any(|forced| covers(*forced, *bypass))
+            {
                 routes.push_str(&format!("route replace throw {bypass} table {TABLE}\n"));
             }
         }
-        for forced in &self.forced {
-            for scope in &self.selected {
+        for forced in self.forced.iter().filter(matches_family) {
+            for scope in self.selected.iter().filter(matches_family) {
                 let route = if covers(*scope, *forced) {
                     *forced
                 } else if covers(*forced, *scope) {
@@ -187,38 +233,61 @@ impl Routes {
             // Protect these even when an operator supplies a force-tunnel rule.
             routes.push_str(&format!("route replace throw {lan} table {TABLE}\n"));
         }
-        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
-        for address in &state.endpoints {
-            routes.push_str(&format!("route replace throw {address}/32 table {TABLE}\n"));
+        for &address in endpoints {
+            if address.is_ipv6() == ipv6 {
+                routes.push_str(&format!(
+                    "route replace throw {} table {TABLE}\n",
+                    host_cidr(address)
+                ));
+            }
         }
-        if !routes.is_empty() {
-            let mut child = Command::new("ip")
-                .args(["-4", "-batch", "-"])
-                .stdin(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            let write = child
-                .stdin
-                .take()
-                .context("Open ip batch input")?
-                .write_all(routes.as_bytes());
-            let output = child.wait_with_output()?;
-            ensure!(
-                output.status.success(),
-                "Install TUN routes: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            write?;
+        routes
+    }
+
+    fn apply_batch(flag: &str, routes: &str) -> Result<()> {
+        if routes.is_empty() {
+            return Ok(());
         }
+        let mut child = Command::new("ip")
+            .args([flag, "-batch", "-"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let write = child
+            .stdin
+            .take()
+            .context("Open ip batch input")?
+            .write_all(routes.as_bytes());
+        let output = child.wait_with_output()?;
+        ensure!(
+            output.status.success(),
+            "Install TUN routes ({flag}): {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        write?;
+        Ok(())
+    }
+
+    pub fn activate(&mut self) -> Result<()> {
+        // A dedicated table lets the kernel retain the original routes and lets
+        // teardown delete only rVPN-owned state. A throw falls through to main.
+        let endpoints = self.state.get_mut().unwrap_or_else(|e| e.into_inner()).endpoints.clone();
+        let routes_v4 = self.build_family_batch(false, &endpoints);
+        Self::apply_batch("-4", &routes_v4)?;
         ip(&["-4", "rule", "add", "priority", PRIORITY, "lookup", TABLE])?;
+        if self.has_v6 {
+            let routes_v6 = self.build_family_batch(true, &endpoints);
+            Self::apply_batch("-6", &routes_v6)?;
+            ip(&["-6", "rule", "add", "priority", PRIORITY, "lookup", TABLE])?;
+        }
         self.active = true;
         Ok(())
     }
 
     pub fn pin(&self, address: IpAddr) -> Result<()> {
-        let IpAddr::V4(address) = address else {
+        if address.is_ipv6() && !self.has_v6 {
             return Ok(());
-        };
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.endpoints.contains(&address) {
             self.replace(address, RoutingDecision::Bypass)?;
@@ -236,10 +305,10 @@ impl Routes {
     ) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for &address in ips {
-            let IpAddr::V4(address) = address else {
+            if address.is_ipv6() && !self.has_v6 {
                 continue;
-            };
-            if private(address)
+            }
+            if private_ip(address)
                 || state.endpoints.contains(&address)
                 || !self.selected.iter().any(|range| range.contains(address))
             {
@@ -260,11 +329,12 @@ impl Routes {
         Ok(())
     }
 
-    fn replace(&self, address: Ipv4Addr, decision: RoutingDecision) -> Result<()> {
-        let host = format!("{address}/32");
+    fn replace(&self, address: IpAddr, decision: RoutingDecision) -> Result<()> {
+        let flag = family_flag(address);
+        let host = host_cidr(address);
         match decision {
             RoutingDecision::Tunnel => ip(&[
-                "-4",
+                flag,
                 "route",
                 "replace",
                 &host,
@@ -274,16 +344,16 @@ impl Routes {
                 TABLE,
             ])?,
             RoutingDecision::Bypass => {
-                ip(&["-4", "route", "replace", "throw", &host, "table", TABLE])?
+                ip(&[flag, "route", "replace", "throw", &host, "table", TABLE])?
             }
             RoutingDecision::Block => {
-                ip(&["-4", "route", "replace", "prohibit", &host, "table", TABLE])?
+                ip(&[flag, "route", "replace", "prohibit", &host, "table", TABLE])?
             }
         };
         Ok(())
     }
 
-    fn refresh(&self, state: &mut State, address: Ipv4Addr) -> Result<()> {
+    fn refresh(&self, state: &mut State, address: IpAddr) -> Result<()> {
         let leases = state
             .leases
             .get_mut(&address)
@@ -297,7 +367,7 @@ impl Routes {
                 state.installed.insert(address, decision);
             }
         } else if state.installed.contains_key(&address) {
-            let host: IpNetwork = format!("{address}/32").parse()?;
+            let host: IpNetwork = host_cidr(address).parse()?;
             let covered_by_force = self.forced.iter().any(|net| net.contains(address));
             if self.forced.contains(&host) || (self.selected.contains(&host) && covered_by_force) {
                 self.replace(address, RoutingDecision::Tunnel)?;
@@ -306,7 +376,7 @@ impl Routes {
             } else if self.full_unknown && self.selected.contains(&host) {
                 self.replace(address, RoutingDecision::Tunnel)?;
             } else {
-                ip(&["-4", "route", "del", &host.to_string(), "table", TABLE])?;
+                ip(&[family_flag(address), "route", "del", &host.to_string(), "table", TABLE])?;
             }
             state.installed.remove(&address);
         }
@@ -342,12 +412,20 @@ impl Drop for Routes {
     fn drop(&mut self) {
         if self.active {
             if let Err(error) = ip(&["-4", "rule", "del", "priority", PRIORITY, "lookup", TABLE]) {
-                tracing::error!(%error, "Failed to restore routing policy");
+                tracing::error!(%error, "Failed to restore IPv4 routing policy");
+            }
+            if self.has_v6 {
+                if let Err(error) = ip(&["-6", "rule", "del", "priority", PRIORITY, "lookup", TABLE]) {
+                    tracing::error!(%error, "Failed to restore IPv6 routing policy");
+                }
             }
         }
-        if ip(&["-4", "route", "flush", "table", TABLE]).is_ok()
-            && ip(&["-4", "rule", "show"]).is_ok_and(|rules| !owns_rule(&rules))
-        {
+        let v4_clean = ip(&["-4", "route", "flush", "table", TABLE]).is_ok()
+            && ip(&["-4", "rule", "show"]).is_ok_and(|rules| !owns_rule(&rules));
+        let v6_clean = !self.has_v6
+            || (ip(&["-6", "route", "flush", "table", TABLE]).is_ok()
+                && ip(&["-6", "rule", "show"]).is_ok_and(|rules| !owns_rule(&rules)));
+        if v4_clean && v6_clean {
             let _ = std::fs::remove_file(&self.marker);
         }
     }
@@ -373,17 +451,21 @@ pub fn recover() -> Result<()> {
     if marker.try_exists()? {
         let mut lock = fslock::LockFile::open("/run/rvpn-tun-routes.lock")?;
         if lock.try_lock()? && marker.try_exists()? {
-            if owns_rule(&ip(&["-4", "rule", "show"])?) {
-                ip(&["-4", "rule", "del", "priority", PRIORITY, "lookup", TABLE])?;
-            }
-            // A closed TUN device can already have removed the last table entry.
-            if !Command::new("ip")
-                .args(["-4", "route", "show", "table", TABLE])
-                .output()?
-                .stdout
-                .is_empty()
-            {
-                ip(&["-4", "route", "flush", "table", TABLE])?;
+            for flag in ["-4", "-6"] {
+                if let Ok(rules) = ip(&[flag, "rule", "show"]) {
+                    if owns_rule(&rules) {
+                        let _ = ip(&[flag, "rule", "del", "priority", PRIORITY, "lookup", TABLE]);
+                    }
+                }
+                // A closed TUN device can already have removed the last table entry.
+                if let Ok(out) = Command::new("ip")
+                    .args([flag, "route", "show", "table", TABLE])
+                    .output()
+                {
+                    if !out.stdout.is_empty() {
+                        let _ = ip(&[flag, "route", "flush", "table", TABLE]);
+                    }
+                }
             }
             std::fs::remove_file(marker)?;
         }
@@ -418,5 +500,15 @@ mod tests {
         );
         assert_eq!(preferred_route([Bypass].into_iter()), Some(Bypass));
         assert_eq!(preferred_route(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn private_ip_filters_ipv6_local_ranges() {
+        for addr in ["::1", "::", "fe80::1", "fc00::1", "fd00:200::2", "ff02::1"] {
+            assert!(private_ip(addr.parse().unwrap()), "{addr}");
+        }
+        for addr in ["2001:4860:4860::8888", "2606:4700:4700::1111"] {
+            assert!(!private_ip(addr.parse().unwrap()), "{addr}");
+        }
     }
 }

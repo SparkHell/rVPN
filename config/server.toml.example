@@ -18,6 +18,9 @@ dhcp_range = "10.200.0.0/24"
 [server.tun]
 enabled = true
 tun_ip = "10.200.0.1/24"
+# Optional IPv6 TUN subnet (enables dual-stack TUN + ip6tables NAT66 forwarding).
+# Requires `net.ipv6.conf.all.forwarding = 1` and host IPv6 connectivity.
+# tun_ipv6 = "fd00:200::1/64"
 # Optional exceptions for TCP/UDP proxy destinations only, e.g. ["10.200.0.42/32"].
 proxy_allow_cidrs = []
 mtu = 1420

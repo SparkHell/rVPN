@@ -261,17 +261,29 @@ impl SplitTunnel {
             .copied().filter(IpAddr::is_ipv4).collect()
     }
 
+    /// Return all server endpoint IPs (both IPv4 and IPv6) that must bypass the TUN interface.
+    pub async fn server_exceptions(&self) -> Vec<IpAddr> {
+        let bypass = self.server_bypass.read().await;
+        bypass.ips.iter().chain(bypass.resolved.values().flatten())
+            .copied().collect()
+    }
+
     /// Snapshot the IPv4 policy for a kernel-routed TUN session.
     pub async fn ipv4_routes(&self) -> (Vec<IpNetwork>, Vec<IpNetwork>, bool) {
+        self.tun_routes(false).await
+    }
+
+    /// Snapshot the IPv4 (and optionally IPv6) policy for a kernel-routed TUN session.
+    pub async fn tun_routes(&self, include_ipv6: bool) -> (Vec<IpNetwork>, Vec<IpNetwork>, bool) {
         if !self.config.enabled {
             return (Vec::new(), Vec::new(), true);
         }
         let data = self.data.read().await;
-        let ipv4 = |table: &IpNetworkTable<bool>| table.iter()
+        let collect = |table: &IpNetworkTable<bool>| table.iter()
             .map(|(network, _)| network)
-            .filter(|network| matches!(network, IpNetwork::V4(_)))
+            .filter(|network| include_ipv6 || matches!(network, IpNetwork::V4(_)))
             .collect::<Vec<_>>();
-        (ipv4(&data.bypass_networks), ipv4(&data.tunnel_networks),
+        (collect(&data.bypass_networks), collect(&data.tunnel_networks),
          !self.config.builtin_bypass_countries.is_empty())
     }
 

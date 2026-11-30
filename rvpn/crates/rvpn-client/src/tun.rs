@@ -18,6 +18,9 @@ pub struct TunDevice {
     /// Configuration
     config: TunConfig,
 
+    /// Whether IPv6 packets are enabled on this TUN device
+    ipv6_enabled: bool,
+
     /// Async TUN device handle
     device: Option<tun_rs::AsyncDevice>,
 }
@@ -25,10 +28,20 @@ pub struct TunDevice {
 impl TunDevice {
     /// Create a new TUN device with server-assigned IP
     pub fn create_with_ip(config: &TunConfig, ip_cidr: &str) -> Result<Self> {
-        Self::create_with_peer(config, ip_cidr, None)
+        Self::create_with_peer_and_v6(config, ip_cidr, None, None)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn create_with_peer(config: &TunConfig, ip_cidr: &str, peer: Option<std::net::Ipv4Addr>) -> Result<Self> {
+        Self::create_with_peer_and_v6(config, ip_cidr, peer, None)
+    }
+
+    pub(crate) fn create_with_peer_and_v6(
+        config: &TunConfig,
+        ip_cidr: &str,
+        peer: Option<std::net::Ipv4Addr>,
+        ipv6: Option<(std::net::Ipv6Addr, u8)>,
+    ) -> Result<Self> {
         // Parse CIDR notation (e.g., "10.200.0.2/24") to get IP and netmask
         let (ip_addr, prefix_len) = parse_cidr(ip_cidr)
             .with_context(|| format!("Invalid IP address format: {}", ip_cidr))?;
@@ -38,6 +51,11 @@ impl TunDevice {
             .mtu(config.mtu)
             .layer(tun_rs::Layer::L3)
             .ipv4(ip_addr, prefix_len, peer);
+        let builder = if let Some((v6_addr, v6_prefix)) = ipv6 {
+            builder.ipv6(v6_addr, v6_prefix)
+        } else {
+            builder
+        };
         #[cfg(target_os = "macos")]
         let builder = builder.associate_route(false);
         let builder = if let Some(name) = &config.interface_name { builder.name(name) } else { builder };
@@ -66,8 +84,8 @@ impl TunDevice {
         // Get actual device name (may differ from requested if auto-assigned)
         let device_name = device.name().unwrap_or_else(|_| "unknown".to_string());
         info!(
-            "TUN device '{}' created with IP {}/{}, MTU {}",
-            device_name, ip_addr, prefix_len, config.mtu
+            "TUN device '{}' created with IPv4 {}/{}, IPv6 {:?}, MTU {}",
+            device_name, ip_addr, prefix_len, ipv6, config.mtu
         );
 
         // Wrap in AsyncDevice for async operations
@@ -76,6 +94,7 @@ impl TunDevice {
 
         Ok(Self {
             config: config.clone(),
+            ipv6_enabled: ipv6.is_some(),
             device: Some(async_device),
         })
     }
@@ -105,7 +124,7 @@ impl TunDevice {
         &self,
         tunnel: Arc<RwLock<VpnTunnel>>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
-        blocked: impl Fn(std::net::Ipv4Addr) -> bool,
+        blocked: impl Fn(std::net::IpAddr) -> bool,
     ) -> Result<()> {
         let if_name = self.config.interface_name.as_deref().unwrap_or("(auto)");
         info!("Starting TUN device {}", if_name);
@@ -168,11 +187,19 @@ impl TunDevice {
                     match result {
                         Ok(n) if n > 0 => {
                             let packet = &tun_buffer[..n];
-                            // Desktop TUN currently negotiates only an IPv4 address.
-                            if packet.len() < 20 || packet[0] >> 4 != 4 {
-                                continue;
-                            }
-                            let destination = std::net::Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+                            let version = packet[0] >> 4;
+                            let destination: std::net::IpAddr = match version {
+                                4 if packet.len() >= 20 => std::net::IpAddr::V4(
+                                    std::net::Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]),
+                                ),
+                                6 if self.ipv6_enabled && packet.len() >= 40 => {
+                                    let Ok(octets) = <[u8; 16]>::try_from(&packet[24..40]) else {
+                                        continue;
+                                    };
+                                    std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))
+                                }
+                                _ => continue,
+                            };
                             if blocked(destination) {
                                 continue;
                             }
@@ -181,8 +208,19 @@ impl TunDevice {
 
                             // Parse packet for logging/debugging
                             if let Some(packet_info) = parse_packet(packet) {
-                                if matches!(packet_info.dst_ip, std::net::IpAddr::V4(ip)
-                                    if ip.is_private() || ip.is_loopback() || ip.is_link_local()) {
+                                let is_local = match packet_info.dst_ip {
+                                    std::net::IpAddr::V4(ip) => {
+                                        ip.is_private() || ip.is_loopback() || ip.is_link_local()
+                                    }
+                                    std::net::IpAddr::V6(ip) => {
+                                        ip.is_loopback()
+                                            || ip.is_unspecified()
+                                            || ip.is_multicast()
+                                            || ip.is_unicast_link_local()
+                                            || ip.is_unique_local()
+                                    }
+                                };
+                                if is_local {
                                     continue;
                                 }
                                 trace!(

@@ -1839,6 +1839,7 @@ where
         // 2. In TUN mode: allocate IP and send VirtualIp after X3DH
         //    Do this BEFORE splitting the WebSocket so we can send directly
         let mut allocated_ip_for_tun: Option<std::net::IpAddr> = None;
+        let mut allocated_ipv6_for_tun: Option<std::net::IpAddr> = None;
         if self.tun_config.enabled {
             info!("TUN_MODE: tun_config.enabled=true for client {}", self.peer_addr);
             if let Some(ref tun_server) = self.tun_server {
@@ -1846,13 +1847,14 @@ where
                 // Allocate IP from pool, keyed by client identity so a
                 // reconnecting client reclaims its previous tunnel IP
                 let client_id = self.tun_client_id();
-                match tun_server.allocate_ip(client_id).await {
-                    Ok(allocated_ip) => {
+                match tun_server.allocate_ips(client_id).await {
+                    Ok((allocated_ip, allocated_ipv6)) => {
                         info!(
-                            "Allocated IP {} for client {}",
-                            allocated_ip, self.peer_addr
+                            "Allocated IP {} (IPv6 {:?}) for client {}",
+                            allocated_ip, allocated_ipv6, self.peer_addr
                         );
                         allocated_ip_for_tun = Some(allocated_ip);
+                        allocated_ipv6_for_tun = allocated_ipv6;
 
                         // Build VirtualIp message
                         // Parse gateway IP from tun_ip (e.g., "10.200.0.1/24" -> "10.200.0.1")
@@ -1862,6 +1864,16 @@ where
                             .split('/')
                             .next()
                             .and_then(|ip| ip.parse().ok());
+                        let (gateway_ipv6, ipv6_prefix) = self
+                            .tun_config
+                            .tun_ipv6
+                            .as_deref()
+                            .and_then(|cidr| {
+                                let (ip, prefix) = cidr.split_once('/')?;
+                                Some((ip.parse::<std::net::Ipv6Addr>().ok()?, prefix.parse::<u8>().ok()?))
+                            })
+                            .map(|(gw, prefix)| (Some(gw), Some(prefix)))
+                            .unwrap_or((None, None));
 
                         let virtual_ip = rvpn_core::protocol::VirtualIp {
                             ipv4: if let std::net::IpAddr::V4(v4) = allocated_ip {
@@ -1869,8 +1881,13 @@ where
                             } else {
                                 None
                             },
-                            ipv6: None,
+                            ipv6: match allocated_ipv6 {
+                                Some(std::net::IpAddr::V6(v6)) => Some(v6),
+                                _ => None,
+                            },
                             gateway_ip,
+                            gateway_ipv6,
+                            ipv6_prefix,
                             dns_servers: self.tun_config.dns_servers.clone(),
                             mtu: self.tun_config.mtu,
                         };
@@ -1973,6 +1990,19 @@ where
                             "Failed to register client {} with TUN server: {}",
                             allocated_ip, e
                         );
+                    }
+                }
+                if let Some(allocated_ipv6) = allocated_ipv6_for_tun {
+                    match ts.register_client(allocated_ipv6, tun_response_tx.clone()).await {
+                        Ok(()) => {
+                            info!("Successfully registered client IPv6 {} with TUN server", allocated_ipv6);
+                        }
+                        Err(e) => {
+                            error!(
+                                "Failed to register client IPv6 {} with TUN server: {}",
+                                allocated_ipv6, e
+                            );
+                        }
                     }
                 }
             } else {
@@ -2218,10 +2248,18 @@ where
         if let Some(ref ts) = tun_server {
             if let Some(client_ip) = allocated_ip_for_tun {
                 if let Err(e) = ts
-                    .unregister_client(client_ip, &tun_client_id, tun_response_tx)
+                    .unregister_client(client_ip, &tun_client_id, tun_response_tx.clone())
                     .await
                 {
                     warn!("Failed to unregister client {} from TUN server: {}", client_ip, e);
+                }
+            }
+            if let Some(client_ipv6) = allocated_ipv6_for_tun {
+                if let Err(e) = ts
+                    .unregister_client(client_ipv6, &tun_client_id, tun_response_tx)
+                    .await
+                {
+                    warn!("Failed to unregister client IPv6 {} from TUN server: {}", client_ipv6, e);
                 }
             }
         }

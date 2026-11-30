@@ -258,28 +258,42 @@ fn setup_tun_routing(config: &TunNetworkConfig) -> Result<()> {
 
     let network = tun_preflight::subnet(&config.tun_ip)?.to_string();
     // Linux normally creates the connected route when assigning the interface address.
-    if tun_preflight::has_connected_route(&network, &config.interface_name)? {
-        return Ok(());
-    }
-    // Add route to TUN network via TUN interface
-    let output = Command::new("ip")
-        .args(["route", "add", &network, "dev", &config.interface_name])
-        .output()?;
+    if !tun_preflight::has_connected_route(&network, &config.interface_name)? {
+        // Add route to TUN network via TUN interface
+        let output = Command::new("ip")
+            .args(["-4", "route", "add", &network, "dev", &config.interface_name])
+            .output()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::ensure!(tun_preflight::has_connected_route(&network, &config.interface_name)?,
-            "Failed to add route {network} on {}: {stderr}", config.interface_name);
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::ensure!(tun_preflight::has_connected_route(&network, &config.interface_name)?,
+                "Failed to add route {network} on {}: {stderr}", config.interface_name);
+        }
+        info!("Added route for {} via {}", network, config.interface_name);
     }
 
-    info!("Added route for {} via {}", network, config.interface_name);
+    if let Some(ref tun_ipv6) = config.tun_ipv6 {
+        let network_v6 = tun_preflight::subnet_v6(tun_ipv6)?.to_string();
+        if !tun_preflight::has_connected_route_v6(&network_v6, &config.interface_name)? {
+            let output = Command::new("ip")
+                .args(["-6", "route", "add", &network_v6, "dev", &config.interface_name])
+                .output()?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                anyhow::ensure!(tun_preflight::has_connected_route_v6(&network_v6, &config.interface_name)?,
+                    "Failed to add IPv6 route {network_v6} on {}: {stderr}", config.interface_name);
+            }
+            info!("Added IPv6 route for {} via {}", network_v6, config.interface_name);
+        }
+    }
     Ok(())
 }
 
 /// Firewall entries installed and removed by this server instance.
 struct TunForwarding {
     owner: String,
-    rules: Vec<Vec<String>>,
+    rules: Vec<(&'static str, Vec<String>)>,
 }
 
 impl TunForwarding {
@@ -295,7 +309,7 @@ impl TunForwarding {
         // A forced process exit can leave rules in the kernel. Remove only
         // this interface's tagged rules, including rules for its old subnet.
         for (table, chain) in [("nat", "POSTROUTING"), ("filter", "FORWARD"), ("filter", "INPUT")] {
-            forwarding.remove_stale(table, chain)?;
+            forwarding.remove_stale("iptables", table, chain)?;
         }
 
         if config.network.nat_enabled {
@@ -308,54 +322,83 @@ impl TunForwarding {
             let (gateway, prefix) = config.tun.tun_ip.split_once('/').context("Missing TUN CIDR prefix")?;
             let network = ip_network::Ipv4Network::new_truncate(gateway.parse()?, prefix.parse()?)?.to_string();
 
-            forwarding.add("nat", "POSTROUTING", &["-s", &network, "-o", egress, "-j", "MASQUERADE"])?;
-            forwarding.add("filter", "FORWARD", &["-i", egress, "-o", device, "-d", &network,
+            forwarding.add("iptables", "nat", "POSTROUTING", &["-s", &network, "-o", egress, "-j", "MASQUERADE"])?;
+            forwarding.add("iptables", "filter", "FORWARD", &["-i", egress, "-o", device, "-d", &network,
                 "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])?;
-            forwarding.add("filter", "FORWARD", &["-i", device, "-o", egress, "-s", &network, "-j", "ACCEPT"])?;
+            forwarding.add("iptables", "filter", "FORWARD", &["-i", device, "-o", egress, "-s", &network, "-j", "ACCEPT"])?;
         }
         // Insertion order puts the private-destination blocks above the egress accept rule.
         for range in ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4"] {
-            forwarding.add("filter", "FORWARD", &["-i", device, "-d", range, "-j", "DROP"])?;
-            forwarding.add("filter", "INPUT", &["-i", device, "-d", range, "-j", "DROP"])?;
+            forwarding.add("iptables", "filter", "FORWARD", &["-i", device, "-d", range, "-j", "DROP"])?;
+            forwarding.add("iptables", "filter", "INPUT", &["-i", device, "-d", range, "-j", "DROP"])?;
+        }
+
+        if let Some(ref tun_ipv6) = config.tun.tun_ipv6 {
+            anyhow::ensure!(
+                std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/forwarding")?.trim() == "1",
+                "Enable net.ipv6.conf.all.forwarding before starting the IPv6 TUN server"
+            );
+            for (table, chain) in [("nat", "POSTROUTING"), ("filter", "FORWARD"), ("filter", "INPUT")] {
+                forwarding.remove_stale("ip6tables", table, chain)?;
+            }
+            if config.network.nat_enabled {
+                let output = Command::new("ip").args(["-6", "route", "show", "default"]).output()?;
+                anyhow::ensure!(output.status.success(), "Could not inspect the default IPv6 route");
+                let route = String::from_utf8(output.stdout)?;
+                let egress = route.lines().next().unwrap_or_default().split_whitespace()
+                    .skip_while(|word| *word != "dev").nth(1).context("Missing default IPv6 egress interface")?;
+                anyhow::ensure!(egress != device, "TUN interface cannot also be the server's default IPv6 egress");
+                let network_v6 = tun_preflight::subnet_v6(tun_ipv6)?.to_string();
+
+                forwarding.add("ip6tables", "nat", "POSTROUTING", &["-s", &network_v6, "-o", egress, "-j", "MASQUERADE"])?;
+                forwarding.add("ip6tables", "filter", "FORWARD", &["-i", egress, "-o", device, "-d", &network_v6,
+                    "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])?;
+                forwarding.add("ip6tables", "filter", "FORWARD", &["-i", device, "-o", egress, "-s", &network_v6, "-j", "ACCEPT"])?;
+            }
+            // Block private/reserved IPv6 destinations from TUN clients.
+            for range in ["::/128", "::1/128", "::ffff:0:0/96", "100::/64", "fc00::/7", "fe80::/10", "ff00::/8"] {
+                forwarding.add("ip6tables", "filter", "FORWARD", &["-i", device, "-d", range, "-j", "DROP"])?;
+                forwarding.add("ip6tables", "filter", "INPUT", &["-i", device, "-d", range, "-j", "DROP"])?;
+            }
         }
         Ok(forwarding)
     }
 
-    fn remove_stale(&self, table: &str, chain: &str) -> Result<()> {
-        let output = Command::new("iptables").args(["-w", "2", "-t", table, "-S", chain]).output()?;
-        anyhow::ensure!(output.status.success(), "Inspect {table}/{chain}: {}", String::from_utf8_lossy(&output.stderr));
+    fn remove_stale(&self, program: &str, table: &str, chain: &str) -> Result<()> {
+        let output = Command::new(program).args(["-w", "2", "-t", table, "-S", chain]).output()?;
+        anyhow::ensure!(output.status.success(), "Inspect {program} {table}/{chain}: {}", String::from_utf8_lossy(&output.stderr));
         for line in std::str::from_utf8(&output.stdout)?.lines() {
             let fields: Vec<_> = line.split_ascii_whitespace().map(|f| f.trim_matches('"')).collect();
             if fields.starts_with(&["-A", chain]) && fields.windows(2).any(|w| w == ["--comment", self.owner.as_str()]) {
-                let status = Command::new("iptables").args(["-w", "2", "-t", table, "-D", chain])
+                let status = Command::new(program).args(["-w", "2", "-t", table, "-D", chain])
                     .args(&fields[2..]).status()?;
-                anyhow::ensure!(status.success(), "Remove stale {table}/{chain} rule for {}", self.owner);
+                anyhow::ensure!(status.success(), "Remove stale {program} {table}/{chain} rule for {}", self.owner);
             }
         }
         Ok(())
     }
 
-    fn add(&mut self, table: &str, chain: &str, args: &[&str]) -> Result<()> {
+    fn add(&mut self, program: &'static str, table: &str, chain: &str, args: &[&str]) -> Result<()> {
         let mut rule = vec!["-w".into(), "2".into(), "-t".into(), table.into(), "-C".into(), chain.into()];
         rule.extend(["-m".into(), "comment".into(), "--comment".into(), self.owner.clone()]);
         rule.extend(args.iter().map(|arg| (*arg).to_owned()));
-        if Command::new("iptables").args(&rule).output()?.status.success() {
+        if Command::new(program).args(&rule).output()?.status.success() {
             return Ok(());
         }
         rule[4] = "-I".into();
-        let output = Command::new("iptables").args(&rule).output()?;
-        anyhow::ensure!(output.status.success(), "Install TUN firewall rule: {}", String::from_utf8_lossy(&output.stderr));
+        let output = Command::new(program).args(&rule).output()?;
+        anyhow::ensure!(output.status.success(), "Install {program} TUN firewall rule: {}", String::from_utf8_lossy(&output.stderr));
         rule[4] = "-D".into();
-        self.rules.push(rule);
+        self.rules.push((program, rule));
         Ok(())
     }
 }
 
 impl Drop for TunForwarding {
     fn drop(&mut self) {
-        for rule in self.rules.iter().rev() {
-            if !Command::new("iptables").args(rule).output().is_ok_and(|output| output.status.success()) {
-                warn!("Failed to remove rVPN TUN firewall rule: {:?}", rule);
+        for (program, rule) in self.rules.iter().rev() {
+            if !Command::new(program).args(rule).output().is_ok_and(|output| output.status.success()) {
+                warn!("Failed to remove rVPN {program} TUN firewall rule: {:?}", rule);
             }
         }
     }

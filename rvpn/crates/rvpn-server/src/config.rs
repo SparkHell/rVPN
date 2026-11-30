@@ -335,6 +335,11 @@ pub struct TunNetworkConfig {
     #[serde(default = "default_tun_ip")]
     pub tun_ip: String,
 
+    /// Optional TUN interface IPv6 address (CIDR notation, e.g. "fd00:200::1/64").
+    /// When set, the server assigns paired IPv6 tunnel addresses and enables IPv6 TUN forwarding.
+    #[serde(default)]
+    pub tun_ipv6: Option<String>,
+
     /// TUN interface MTU
     #[serde(default = "default_tun_mtu")]
     pub mtu: u16,
@@ -354,6 +359,7 @@ impl Default for TunNetworkConfig {
             proxy_allow_cidrs: Vec::new(),
             enabled: default_tun_enabled(),
             tun_ip: "10.200.0.1/24".to_string(),
+            tun_ipv6: None,
             mtu: 1420,
             interface_name: "tun0".to_string(),
             dns_servers: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))],

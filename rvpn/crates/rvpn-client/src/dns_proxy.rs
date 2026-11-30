@@ -171,6 +171,22 @@ impl DnsProxy {
         *self.tun_routes.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(routes));
     }
 
+    fn tunnel_ipv6_enabled(&self) -> bool {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        {
+            self.tun_routes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|routes| routes.ipv6_enabled())
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            false
+        }
+    }
+
     /// Start the DNS proxy (runs indefinitely, returns only on fatal error)
     #[allow(dead_code)] // Standalone entry point; the supervisor supplies a bound socket.
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -332,13 +348,12 @@ impl DnsProxy {
                                         wire
                                     } else {
 
-                                    // The server has no IPv6 upstream and build_dns_response
-                                    // strips AAAA records, so an AAAA query can only ever
-                                    // produce an empty answer. Answer locally with an empty
-                                    // NOERROR (NODATA) instead of spending a tunnel
-                                    // round-trip — and during tunnel outages AAAA lookups
-                                    // can no longer stall the client's resolver.
-                                    if qtype == 28 {
+                                    let allow_aaaa = tun_owner.tunnel_ipv6_enabled();
+
+                                    // When the tunnel does not carry IPv6 (e.g. IPv4-only server),
+                                    // answer AAAA locally with an empty NOERROR (NODATA) instead of
+                                    // spending a tunnel round-trip or letting apps attempt unreachable IPv6.
+                                    if qtype == 28 && !allow_aaaa {
                                         let response = DnsResponse {
                                             query_id: 0,
                                             success: true,
@@ -347,36 +362,50 @@ impl DnsProxy {
                                             ttl: 300,
                                             error: None,
                                         };
-                                        let wire = build_dns_response(&data, dns_txid, &response);
+                                        let wire = build_dns_response(&data, dns_txid, &response, false);
                                         break 'answer wire;
                                     }
 
                                     // Check local cache before forwarding through tunnel.
-                                    // A queries only: cached A data must never answer a
-                                    // non-A question (HTTPS/TXT/etc. would get A records).
-                                    if qtype == 1 {
+                                    // A/AAAA queries only: cached address data must never answer a
+                                    // non-address question (HTTPS/TXT/etc.).
+                                    if qtype == 1 || (qtype == 28 && allow_aaaa) {
                                         if let Some(ips) = dns_resolver_clone.lookup_cached(&domain).await {
-                                            debug!("DNS proxy: cache hit for {}, skipping tunnel", domain);
-                                            let ipv4_addrs: Vec<std::net::Ipv4Addr> = ips
-                                                .iter()
-                                                .filter_map(|ip| match ip {
-                                                    IpAddr::V4(v4) => Some(*v4),
-                                                    _ => None,
-                                                })
-                                                .collect();
-                                            // Use the actual remaining TTL from the cache entry
-                                            let ttl = dns_resolver_clone.get_remaining_ttl(&domain).await.unwrap_or(14400);
-                                            let response = DnsResponse {
-                                                query_id: 0,
-                                                success: true,
-                                                ipv4_addrs,
-                                                ipv6_addrs: vec![],
-                                                ttl,
-                                                error: None,
+                                            let ipv4_addrs: Vec<std::net::Ipv4Addr> = if qtype == 1 {
+                                                ips.iter()
+                                                    .filter_map(|ip| match ip {
+                                                        IpAddr::V4(v4) => Some(*v4),
+                                                        _ => None,
+                                                    })
+                                                    .collect()
+                                            } else {
+                                                vec![]
                                             };
-                                            let wire = build_dns_response(&data, dns_txid, &response);
-                                            cache_hit = true;
-                                            break 'answer wire;
+                                            let ipv6_addrs: Vec<std::net::Ipv6Addr> = if qtype == 28 {
+                                                ips.iter()
+                                                    .filter_map(|ip| match ip {
+                                                        IpAddr::V6(v6) => Some(*v6),
+                                                        _ => None,
+                                                    })
+                                                    .collect()
+                                            } else {
+                                                vec![]
+                                            };
+                                            if !ipv4_addrs.is_empty() || !ipv6_addrs.is_empty() {
+                                                debug!("DNS proxy: cache hit for {} (qtype={}), skipping tunnel", domain, qtype);
+                                                let ttl = dns_resolver_clone.get_remaining_ttl(&domain).await.unwrap_or(14400);
+                                                let response = DnsResponse {
+                                                    query_id: 0,
+                                                    success: true,
+                                                    ipv4_addrs,
+                                                    ipv6_addrs,
+                                                    ttl,
+                                                    error: None,
+                                                };
+                                                let wire = build_dns_response(&data, dns_txid, &response, allow_aaaa);
+                                                cache_hit = true;
+                                                break 'answer wire;
+                                            }
                                         }
                                     }
 
@@ -398,7 +427,7 @@ impl DnsProxy {
                                         // instead of a NOERROR with no answers —
                                         // NODATA wrongly tells stubs the name
                                         // exists but has no such record.
-                                        Ok(Ok(Some(r))) if r.success => build_dns_response(&data, dns_txid, &r),
+                                        Ok(Ok(Some(r))) if r.success => build_dns_response(&data, dns_txid, &r, allow_aaaa),
                                         _ => build_dns_servfail(&data, dns_txid),
                                     };
                                     wire
@@ -816,7 +845,7 @@ async fn prepare_tun_answer(
         return Ok(None);
     }
     let decision = split.decide(domain, &ips).await;
-    if qtype == 28 && decision != RoutingDecision::Bypass {
+    if qtype == 28 && decision != RoutingDecision::Bypass && !routes.ipv6_enabled() {
         return Ok(Some(build_dns_error(query, txid, 0)));
     }
     let ttl = answer.answers.iter().map(|record| record.ttl).min().unwrap_or_default().max(1);
@@ -878,11 +907,11 @@ fn parse_dns_query(data: &[u8]) -> Result<(u16, String, u16)> {
 ///
 /// `query` is the original raw wire-format query packet (for extracting the question section).
 /// `txid` is the DNS transaction ID (from `parse_dns_query`).
-fn build_dns_response(query: &[u8], txid: u16, response: &DnsResponse) -> Vec<u8> {
-    // Server has no IPv6 upstream — strip AAAA records to prevent applications
-    // from attempting IPv6 connections that will fail with "Network is unreachable".
-    let ancount = response.ipv4_addrs.len() as u16;
-    let mut out = Vec::with_capacity(64 + 16 * ancount as usize);
+/// `include_ipv6` controls whether AAAA records are emitted (enabled when IPv6 tunneling is active).
+fn build_dns_response(query: &[u8], txid: u16, response: &DnsResponse, include_ipv6: bool) -> Vec<u8> {
+    let v6_count = if include_ipv6 { response.ipv6_addrs.len() } else { 0 };
+    let ancount = (response.ipv4_addrs.len() + v6_count) as u16;
+    let mut out = Vec::with_capacity(64 + 16 * response.ipv4_addrs.len() + 28 * v6_count);
 
     // Header
     out.extend_from_slice(&txid.to_be_bytes());
@@ -910,7 +939,16 @@ fn build_dns_response(query: &[u8], txid: u16, response: &DnsResponse) -> Vec<u8
         out.extend_from_slice(&addr.octets());
     }
 
-    // AAAA records intentionally omitted — server lacks IPv6 connectivity.
+    if include_ipv6 {
+        for addr in &response.ipv6_addrs {
+            out.extend_from_slice(&[0xC0, 0x0C]); // name pointer → offset 12
+            out.extend_from_slice(&[0x00, 0x1C]); // Type AAAA (28)
+            out.extend_from_slice(&[0x00, 0x01]); // Class IN
+            out.extend_from_slice(&ttl);
+            out.extend_from_slice(&[0x00, 0x10]); // RDLENGTH = 16
+            out.extend_from_slice(&addr.octets());
+        }
+    }
 
     out
 }
@@ -1145,6 +1183,34 @@ mod tests {
         }
         assert_eq!(build_dns_nxdomain(&wire[..13], 42).len(), 12);
         assert_eq!(build_dns_servfail(&wire[..13], 42).len(), 12);
+    }
+
+    #[test]
+    fn build_dns_response_emits_aaaa_only_when_ipv6_enabled() {
+        use hickory_proto::{
+            op::{Message, Query},
+            rr::{Name, RData, RecordType},
+        };
+        let mut query = Message::query();
+        query.metadata.id = 77;
+        query.add_query(Query::query(Name::from_ascii("ipv6.example.test.").unwrap(), RecordType::AAAA));
+        let wire = query.to_vec().unwrap();
+        let v6: std::net::Ipv6Addr = "2001:db8::42".parse().unwrap();
+        let resp = DnsResponse {
+            query_id: 1,
+            success: true,
+            ipv4_addrs: vec![],
+            ipv6_addrs: vec![v6],
+            ttl: 120,
+            error: None,
+        };
+
+        let stripped = Message::from_vec(&build_dns_response(&wire, 77, &resp, false)).unwrap();
+        assert!(stripped.answers.is_empty());
+
+        let with_v6 = Message::from_vec(&build_dns_response(&wire, 77, &resp, true)).unwrap();
+        assert_eq!(with_v6.answers.len(), 1);
+        assert_eq!(with_v6.answers[0].data, RData::AAAA(hickory_proto::rr::rdata::AAAA(v6)));
     }
 
     #[tokio::test]

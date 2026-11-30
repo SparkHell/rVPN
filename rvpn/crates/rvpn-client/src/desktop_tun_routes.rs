@@ -1,13 +1,13 @@
-//! Manage disjoint IPv4 capture prefixes on a session-owned virtual interface.
+//! Manage disjoint IPv4 and IPv6 capture prefixes on a session-owned virtual interface.
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Mutex,
     time::{Duration, Instant},
 };
 
 use anyhow::{ensure, Context, Result};
-use ip_network::{IpNetwork, Ipv4Network as Net};
+use ip_network::{IpNetwork, Ipv4Network as Net, Ipv6Network as Net6};
 use rvpn_split_tunnel::RoutingDecision;
 #[cfg(windows)]
 #[path = "windows_tun_routes.rs"]
@@ -18,10 +18,12 @@ use platform::route;
 pub(crate) use platform::wait_for_address;
 
 #[cfg(target_os = "macos")]
-fn route(index: u32, peer: Ipv4Addr, net: Net, add: bool) -> Result<()> {
-    let entry = route_manager::Route::new(net.network_address().into(), net.netmask())
-        .with_gateway(peer.into())
+fn route(index: u32, peer: IpAddr, net: IpNetwork, add: bool) -> Result<()> {
+    let mut entry = route_manager::Route::new(net.network_address(), net.netmask())
         .with_if_index(index);
+    if !peer.is_unspecified() {
+        entry = entry.with_gateway(peer);
+    }
     let mut manager = route_manager::RouteManager::new()?;
     if add {
         manager.add(&entry)
@@ -47,11 +49,125 @@ const LOCAL: [&str; 8] = [
     "240.0.0.0/4",
 ];
 
+const LOCAL_V6: [&str; 7] = [
+    "::/128",
+    "::1/128",
+    "::ffff:0:0/96",
+    "100::/64",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+];
+
 fn v4(networks: &[IpNetwork]) -> impl Iterator<Item = Net> + '_ {
     networks.iter().filter_map(|net| match net {
         IpNetwork::V4(net) => Some(*net),
         _ => None,
     })
+}
+
+fn v6(networks: &[IpNetwork]) -> impl Iterator<Item = Net6> + '_ {
+    networks.iter().filter_map(|net| match net {
+        IpNetwork::V6(net) => Some(*net),
+        _ => None,
+    })
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+enum Bound128 {
+    Addr(u128),
+    End,
+}
+
+// Sweep all IPv6 prefix boundaries once, using Bound128::End for 2^128.
+fn capture_policy_v6(
+    selected: &[Net6],
+    direct: &[IpNetwork],
+    forced: &[IpNetwork],
+    full: bool,
+    local: &[Net6],
+) -> HashSet<Net6> {
+    let mut events = BTreeMap::<Bound128, [i32; 4]>::new();
+    let mut record = |net: Net6, kind: usize| {
+        let start = Bound128::Addr(u128::from(net.network_address()));
+        let end = u128::from(net.last_address())
+            .checked_add(1)
+            .map_or(Bound128::End, Bound128::Addr);
+        events.entry(start).or_default()[kind] += 1;
+        events.entry(end).or_default()[kind] -= 1;
+    };
+    for &net in selected {
+        record(net, 0);
+    }
+    for net in v6(direct) {
+        record(net, 1);
+    }
+    for net in v6(forced) {
+        record(net, 2);
+    }
+    for &net in local {
+        record(net, 3);
+    }
+    let mut counts = [0; 4];
+    let mut start: Option<u128> = None;
+    let mut result = HashSet::new();
+    for (point, changes) in events {
+        for (count, delta) in counts.iter_mut().zip(changes) {
+            *count += delta;
+        }
+        let capture =
+            counts[0] > 0 && counts[3] == 0 && (counts[2] > 0 || (full && counts[1] == 0));
+        if capture {
+            if let Bound128::Addr(addr) = point {
+                start.get_or_insert(addr);
+            }
+        } else if let Some(first) = start.take() {
+            let last = match point {
+                Bound128::Addr(addr) => addr - 1,
+                Bound128::End => u128::MAX,
+            };
+            result.extend(Net6::summarize_address_range(first.into(), last.into()));
+        }
+    }
+    result
+}
+
+fn covering_v6(nets: &HashSet<Net6>, ip: Ipv6Addr) -> Option<Net6> {
+    std::iter::successors(Some(Net6::from(ip)), Net6::supernet).find(|net| nets.contains(net))
+}
+
+fn host_change_v6(nets: &HashSet<Net6>, ip: Ipv6Addr, capture: bool) -> (Vec<Net6>, Vec<Net6>) {
+    let host = Net6::from(ip);
+    let mut add = Vec::new();
+    let mut remove = Vec::new();
+    match (covering_v6(nets, ip), capture) {
+        (Some(mut net), false) => {
+            remove.push(net);
+            while net != host {
+                for child in net.subnets() {
+                    if child.contains(ip) {
+                        net = child;
+                    } else {
+                        add.push(child);
+                    }
+                }
+            }
+        }
+        (None, true) => {
+            let mut net = host;
+            while let Some(parent) = net.supernet() {
+                let sibling = parent.subnets().find(|child| *child != net).unwrap();
+                if !nets.contains(&sibling) {
+                    break;
+                }
+                remove.push(sibling);
+                net = parent;
+            }
+            add.push(net);
+        }
+        _ => {}
+    }
+    (add, remove)
 }
 
 // Sweep all prefix boundaries once, including 2^32 for the end of /0.
@@ -145,98 +261,159 @@ fn host_change(nets: &HashSet<Net>, ip: Ipv4Addr, capture: bool) -> (Vec<Net>, V
 #[derive(Default)]
 struct State {
     owned: HashSet<Net>,
-    pins: HashSet<Ipv4Addr>,
-    leases: HashMap<Ipv4Addr, HashMap<String, (RoutingDecision, Instant)>>,
-    blocked: HashSet<Ipv4Addr>,
+    owned_v6: HashSet<Net6>,
+    pins: HashSet<IpAddr>,
+    leases: HashMap<IpAddr, HashMap<String, (RoutingDecision, Instant)>>,
+    blocked: HashSet<IpAddr>,
     failed: bool,
 }
 
 pub struct Routes {
     index: u32,
     gateway: Ipv4Addr,
+    gateway_v6: Ipv6Addr,
     selected: Vec<Net>,
+    selected_v6: Vec<Net6>,
     local: Vec<Net>,
+    local_v6: Vec<Net6>,
     base: HashSet<Net>,
+    base_v6: HashSet<Net6>,
     active: bool,
     state: Mutex<State>,
 }
 
 impl Routes {
     pub fn new(
-        (index, gateway): (u32, Ipv4Addr),
+        (index, gateway, gateway_v6): (u32, Ipv4Addr, Option<Ipv6Addr>),
         routes: &[String],
         direct: Vec<IpNetwork>,
         forced: Vec<IpNetwork>,
         full: bool,
     ) -> Result<Self> {
-        let selected: Vec<Net> = routes
-            .iter()
-            .map(|s| s.parse())
-            .collect::<Result<_, _>>()
-            .context("Desktop TUN routes must be IPv4 CIDRs")?;
+        let mut selected = Vec::new();
+        let mut selected_v6 = Vec::new();
+        for s in routes {
+            match s
+                .parse::<IpNetwork>()
+                .context("Desktop TUN routes must be valid IPv4 or IPv6 CIDRs")?
+            {
+                IpNetwork::V4(net) => selected.push(net),
+                IpNetwork::V6(net) => selected_v6.push(net),
+            }
+        }
         ensure!(
             !selected.is_empty(),
             "Desktop TUN requires at least one IPv4 route"
         );
         let local: Vec<Net> = LOCAL.iter().map(|s| s.parse().unwrap()).collect();
+        let local_v6: Vec<Net6> = LOCAL_V6.iter().map(|s| s.parse().unwrap()).collect();
         let base = capture_policy(&selected, &direct, &forced, full, &local);
+        let base_v6 = capture_policy_v6(&selected_v6, &direct, &forced, full, &local_v6);
         Ok(Self {
             index,
             gateway,
+            gateway_v6: gateway_v6.unwrap_or(Ipv6Addr::UNSPECIFIED),
             selected,
+            selected_v6,
             local,
+            local_v6,
             base,
+            base_v6,
             active: false,
             state: Mutex::default(),
         })
     }
 
+    pub fn ipv6_enabled(&self) -> bool {
+        !self.selected_v6.is_empty()
+    }
+
     pub fn activate(&mut self) -> Result<()> {
         let state = self.state.get_mut().unwrap();
         let mut desired = self.base.clone();
+        let mut desired_v6 = self.base_v6.clone();
         for &ip in &state.pins {
-            let (add, remove) = host_change(&desired, ip, false);
-            for net in remove {
-                desired.remove(&net);
+            match ip {
+                IpAddr::V4(v4) => {
+                    let (add, remove) = host_change(&desired, v4, false);
+                    for net in remove {
+                        desired.remove(&net);
+                    }
+                    desired.extend(add);
+                }
+                IpAddr::V6(v6) if !self.selected_v6.is_empty() => {
+                    let (add, remove) = host_change_v6(&desired_v6, v6, false);
+                    for net in remove {
+                        desired_v6.remove(&net);
+                    }
+                    desired_v6.extend(add);
+                }
+                IpAddr::V6(_) => {}
             }
-            desired.extend(add);
         }
         for net in desired {
-            route(self.index, self.gateway, net, true)?;
+            route(self.index, self.gateway.into(), IpNetwork::V4(net), true)?;
             state.owned.insert(net);
+        }
+        for net in desired_v6 {
+            route(self.index, self.gateway_v6.into(), IpNetwork::V6(net), true)?;
+            state.owned_v6.insert(net);
         }
         self.active = true;
         Ok(())
     }
 
-    fn set_capture(&self, state: &mut State, ip: Ipv4Addr, capture: bool) -> Result<()> {
+    fn set_capture(&self, state: &mut State, ip: IpAddr, capture: bool) -> Result<()> {
         ensure!(!state.failed, "Desktop TUN route update previously failed");
-        let (add, remove) = host_change(&state.owned, ip, capture);
-        // Populate the replacement prefixes before deleting the old coverage.
-        for net in add {
-            route(self.index, self.gateway, net, true).inspect_err(|_| state.failed = true)?;
-            state.owned.insert(net);
-        }
-        for net in remove {
-            route(self.index, self.gateway, net, false).inspect_err(|_| state.failed = true)?;
-            state.owned.remove(&net);
+        match ip {
+            IpAddr::V4(v4) => {
+                let (add, remove) = host_change(&state.owned, v4, capture);
+                // Populate the replacement prefixes before deleting the old coverage.
+                for net in add {
+                    route(self.index, self.gateway.into(), IpNetwork::V4(net), true)
+                        .inspect_err(|_| state.failed = true)?;
+                    state.owned.insert(net);
+                }
+                for net in remove {
+                    route(self.index, self.gateway.into(), IpNetwork::V4(net), false)
+                        .inspect_err(|_| state.failed = true)?;
+                    state.owned.remove(&net);
+                }
+            }
+            IpAddr::V6(v6) => {
+                if self.selected_v6.is_empty() {
+                    return Ok(());
+                }
+                let (add, remove) = host_change_v6(&state.owned_v6, v6, capture);
+                for net in add {
+                    route(self.index, self.gateway_v6.into(), IpNetwork::V6(net), true)
+                        .inspect_err(|_| state.failed = true)?;
+                    state.owned_v6.insert(net);
+                }
+                for net in remove {
+                    route(self.index, self.gateway_v6.into(), IpNetwork::V6(net), false)
+                        .inspect_err(|_| state.failed = true)?;
+                    state.owned_v6.remove(&net);
+                }
+            }
         }
         Ok(())
     }
 
     pub fn pin(&self, address: IpAddr) -> Result<()> {
-        if let IpAddr::V4(ip) = address {
-            let mut state = self.state.lock().unwrap();
-            if state.pins.contains(&ip) {
-                return Ok(());
-            }
-            if self.active {
-                self.set_capture(&mut state, ip, false)?;
-            }
-            state.pins.insert(ip);
-            state.blocked.remove(&ip);
-            state.leases.remove(&ip);
+        if address.is_ipv6() && self.selected_v6.is_empty() {
+            return Ok(());
         }
+        let mut state = self.state.lock().unwrap();
+        if state.pins.contains(&address) {
+            return Ok(());
+        }
+        if self.active {
+            self.set_capture(&mut state, address, false)?;
+        }
+        state.pins.insert(address);
+        state.blocked.remove(&address);
+        state.leases.remove(&address);
         Ok(())
     }
 
@@ -250,30 +427,40 @@ impl Routes {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
         for &address in ips {
-            let IpAddr::V4(ip) = address else { continue };
-            if state.pins.contains(&ip)
-                || self.local.iter().any(|n| n.contains(ip))
-                || !self.selected.iter().any(|n| n.contains(ip))
-            {
+            if state.pins.contains(&address) {
+                continue;
+            }
+            let in_scope = match address {
+                IpAddr::V4(ip) => {
+                    !self.local.iter().any(|n| n.contains(ip))
+                        && self.selected.iter().any(|n| n.contains(ip))
+                }
+                IpAddr::V6(ip) => {
+                    !self.selected_v6.is_empty()
+                        && !self.local_v6.iter().any(|n| n.contains(ip))
+                        && self.selected_v6.iter().any(|n| n.contains(ip))
+                }
+            };
+            if !in_scope {
                 continue;
             }
             ensure!(
-                state.leases.len() < 4096 || state.leases.contains_key(&ip),
+                state.leases.len() < 4096 || state.leases.contains_key(&address),
                 "TUN DNS route cache is full"
             );
-            let leases = state.leases.entry(ip).or_default();
+            let leases = state.leases.entry(address).or_default();
             let name = host.to_ascii_lowercase();
             ensure!(
                 leases.len() < 64 || leases.contains_key(&name),
-                "Too many DNS names share {ip}"
+                "Too many DNS names share {address}"
             );
             leases.insert(name, (decision, now + ttl));
-            self.refresh(&mut state, ip, now)?;
+            self.refresh(&mut state, address, now)?;
         }
         Ok(())
     }
 
-    fn refresh(&self, state: &mut State, ip: Ipv4Addr, now: Instant) -> Result<()> {
+    fn refresh(&self, state: &mut State, ip: IpAddr, now: Instant) -> Result<()> {
         let leases = state.leases.get_mut(&ip).unwrap();
         leases.retain(|_, (_, until)| *until > now);
         let decision = [
@@ -292,13 +479,16 @@ impl Routes {
             state.blocked.remove(&ip);
         }
         let capture = decision.map_or_else(
-            || covering(&self.base, ip).is_some(),
+            || match ip {
+                IpAddr::V4(v4) => covering(&self.base, v4).is_some(),
+                IpAddr::V6(v6) => covering_v6(&self.base_v6, v6).is_some(),
+            },
             |d| d != RoutingDecision::Bypass,
         );
         self.set_capture(state, ip, capture)
     }
 
-    pub(crate) fn blocked(&self, ip: Ipv4Addr) -> bool {
+    pub(crate) fn blocked(&self, ip: IpAddr) -> bool {
         self.state.lock().unwrap().blocked.contains(&ip)
     }
 
@@ -324,15 +514,15 @@ impl Routes {
 
 impl Drop for Routes {
     fn drop(&mut self) {
-        for net in self
-            .state
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .owned
-            .drain()
-        {
-            if let Err(error) = route(self.index, self.gateway, net, false) {
-                tracing::warn!(%error, "Failed to remove Desktop TUN route");
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        for net in state.owned.drain() {
+            if let Err(error) = route(self.index, self.gateway.into(), IpNetwork::V4(net), false) {
+                tracing::warn!(%error, "Failed to remove Desktop TUN IPv4 route");
+            }
+        }
+        for net in state.owned_v6.drain() {
+            if let Err(error) = route(self.index, self.gateway_v6.into(), IpNetwork::V6(net), false) {
+                tracing::warn!(%error, "Failed to remove Desktop TUN IPv6 route");
             }
         }
     }
@@ -405,6 +595,37 @@ mod tests {
         assert_eq!(routes, original);
     }
 
+    #[test]
+    fn capture_v6_protects_local_and_carves_pinned_hosts() {
+        let selected = ["::/0".parse().unwrap()];
+        let direct = ["2001:db8:1::/48".parse().unwrap()];
+        let force = ["2001:db8:1:2::/64".parse().unwrap(), "fc00::/7".parse().unwrap()];
+        let local: Vec<Net6> = LOCAL_V6.iter().map(|s| s.parse().unwrap()).collect();
+        let mut policy = capture_policy_v6(&selected, &direct, &force, true, &local);
+        for (ip, expected) in [
+            ("2606:4700:4700::1111", true),
+            ("2001:db8:1:2::5", true),
+            ("2001:db8:1:3::5", false),
+            ("fd00:200::2", false),
+            ("fe80::1", false),
+            ("::1", false),
+        ] {
+            assert_eq!(
+                covering_v6(&policy, ip.parse().unwrap()).is_some(),
+                expected,
+                "{ip}"
+            );
+        }
+        let endpoint: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let (add, remove) = host_change_v6(&policy, endpoint, false);
+        for net in remove {
+            assert!(policy.remove(&net));
+        }
+        policy.extend(add);
+        assert!(covering_v6(&policy, endpoint).is_none());
+        assert!(covering_v6(&policy, "2606:4700:4700::1001".parse().unwrap()).is_some());
+    }
+
     #[tokio::test]
     #[ignore = "requires root on macOS or Administrator and wintun.dll on Windows"]
     async fn desktop_route_lifecycle() {
@@ -427,14 +648,14 @@ mod tests {
         .unwrap();
         let index = device.index().unwrap();
         #[cfg(windows)]
-        wait_for_address(index, "192.0.2.123".parse().unwrap())
+        wait_for_address(index, "192.0.2.123".parse::<Ipv4Addr>().unwrap().into())
             .await
             .unwrap();
         let target = Ipv4Addr::new(198, 51, 100, 42);
         #[cfg(windows)]
-        let best = |ip| {
+        let best = |ip: Ipv4Addr| {
             use windows_sys::Win32::Networking::WinSock::SOCKADDR_INET;
-            let addr = platform::sockaddr(ip);
+            let addr = platform::sockaddr(ip.into());
             let mut found = 0;
             assert_eq!(
                 unsafe { GetBestInterfaceEx((&addr as *const SOCKADDR_INET).cast(), &mut found) },
@@ -461,7 +682,7 @@ mod tests {
         let physical = best(target);
         assert_ne!(physical, index);
         let mut routes = Routes::new(
-            (index, "192.0.2.1".parse().unwrap()),
+            (index, "192.0.2.1".parse().unwrap(), None),
             &["198.51.100.40/30".into()],
             vec![],
             vec![],

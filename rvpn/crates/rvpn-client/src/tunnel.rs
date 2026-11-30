@@ -42,10 +42,16 @@ pub struct VpnTunnel {
     ratchet: Arc<Mutex<DoubleRatchet>>,
     /// Connection state - atomic so receive_loop can set false on exit
     connected: Arc<AtomicBool>,
-    /// Server-assigned virtual IP (received via VirtualIp message)
+    /// Server-assigned virtual IPv4 (received via VirtualIp message)
     pub virtual_ip: Option<std::net::Ipv4Addr>,
-    /// Server-assigned gateway IP (received via VirtualIp message)
+    /// Server-assigned virtual IPv6 (received via VirtualIp message)
+    pub virtual_ipv6: Option<std::net::Ipv6Addr>,
+    /// Server-assigned gateway IPv4 (received via VirtualIp message)
     pub gateway_ip: Option<std::net::Ipv4Addr>,
+    /// Server-assigned gateway IPv6 (received via VirtualIp message)
+    pub gateway_ipv6: Option<std::net::Ipv6Addr>,
+    /// Server-assigned IPv6 prefix length (received via VirtualIp message)
+    pub ipv6_prefix: Option<u8>,
     /// MTU from server
     pub mtu: u16,
     /// Holds the reader/writer/ping helper tasks' shutdown signal. When this
@@ -167,16 +173,16 @@ impl VpnTunnel {
             }
         });
 
-        let (virtual_ip, gateway_ip, mtu) = match wait_for_virtual_ip(
+        let (virtual_ip, virtual_ipv6, gateway_ip, gateway_ipv6, ipv6_prefix, mtu) = match wait_for_virtual_ip(
             &mut virtual_ip_rx,
             std::time::Duration::from_secs(5),
         )
         .await
         {
-            Ok(vip) => (vip.ipv4, vip.gateway_ip, vip.mtu),
+            Ok(vip) => (vip.ipv4, vip.ipv6, vip.gateway_ip, vip.gateway_ipv6, vip.ipv6_prefix, vip.mtu),
             Err(error) => {
                 warn!(%error, "Tunnel authenticated without an assigned IPv4 address");
-                (None, None, 1420)
+                (None, None, None, None, None, 1420)
             }
         };
 
@@ -186,7 +192,10 @@ impl VpnTunnel {
             ratchet,
             connected,
             virtual_ip,
+            virtual_ipv6,
             gateway_ip,
+            gateway_ipv6,
+            ipv6_prefix,
             mtu,
             _ws_tasks: ws_tasks,
         };

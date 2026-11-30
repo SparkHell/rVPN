@@ -201,8 +201,14 @@ pub struct VirtualIp {
     pub ipv4: Option<std::net::Ipv4Addr>,
     /// Assigned IPv6 address
     pub ipv6: Option<std::net::Ipv6Addr>,
-    /// Tunnel gateway IP (for routing)
+    /// Tunnel gateway IPv4 (for routing)
     pub gateway_ip: Option<std::net::Ipv4Addr>,
+    /// Tunnel gateway IPv6 (for routing)
+    #[serde(default)]
+    pub gateway_ipv6: Option<std::net::Ipv6Addr>,
+    /// Tunnel IPv6 prefix length (e.g., 64 or 128)
+    #[serde(default)]
+    pub ipv6_prefix: Option<u8>,
     /// DNS servers
     pub dns_servers: Vec<std::net::IpAddr>,
     /// MTU for the tunnel

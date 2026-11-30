@@ -822,36 +822,65 @@ async fn run_tun(mut config: ClientConfig, ready: oneshot::Sender<Option<String>
                 let tunnel = VpnTunnel::connect(&host, port, &tun_path, config.tls_fingerprint,
                     config.sni_hostname.as_deref(), &config.identity_key_file, config.prekey_bundle.as_deref(),
                     &config.server_identity, Some(&resumption)).await?;
-                let (virtual_ip, server_mtu) = {
+                let (virtual_ip, virtual_ipv6, gateway_ipv6, server_mtu) = {
                     let guard = tunnel.read().await;
                     let address = guard.virtual_ip.context("TUN server did not assign an IPv4 address")?;
-                    info!(%address, gateway = ?guard.gateway_ip, mtu = guard.mtu, "TUN address assigned");
-                    (address, guard.mtu)
+                    info!(
+                        %address,
+                        ipv6 = ?guard.virtual_ipv6,
+                        gateway = ?guard.gateway_ip,
+                        gateway_v6 = ?guard.gateway_ipv6,
+                        mtu = guard.mtu,
+                        "TUN address assigned"
+                    );
+                    (address, guard.virtual_ipv6, guard.gateway_ipv6, guard.mtu)
                 };
+                let use_ipv6 = config.network.ipv6_enabled && virtual_ipv6.is_some();
                 let mut tun_config = config.tun.clone();
                 tun_config.mtu = tun_config.mtu.min(server_mtu);
+                if use_ipv6 {
+                    let has_v6_route = tun_config.routes.iter().any(|r| r.contains(':'));
+                    let has_default_v4 = tun_config.routes.iter().any(|r| r == "0.0.0.0/0");
+                    if !has_v6_route && has_default_v4 {
+                        tun_config.routes.push("::/0".to_owned());
+                    }
+                } else {
+                    tun_config.routes.retain(|r| !r.contains(':'));
+                }
+                let tun_v6 = use_ipv6.then(|| (virtual_ipv6.unwrap(), 128u8));
                 #[cfg(any(windows, target_os = "macos"))]
                 let gateway = tunnel.read().await.gateway_ip.context("TUN server did not assign a gateway")?;
                 #[cfg(target_os = "macos")]
-                let device = TunDevice::create_with_peer(&tun_config, &format!("{virtual_ip}/32"), Some(gateway))?;
+                let device = TunDevice::create_with_peer_and_v6(&tun_config, &format!("{virtual_ip}/32"), Some(gateway), tun_v6)?;
                 #[cfg(not(target_os = "macos"))]
-                let device = TunDevice::create_with_ip(&tun_config, &format!("{virtual_ip}/32"))?;
-                let (direct, forced, full_unknown) = split.ipv4_routes().await;
+                let device = TunDevice::create_with_peer_and_v6(&tun_config, &format!("{virtual_ip}/32"), None, tun_v6)?;
+                let (direct, forced, full_unknown) = split.tun_routes(use_ipv6).await;
                 #[cfg(windows)]
                 let interface = {
                     let index = device.index()?;
-                    crate::tun_routes::wait_for_address(index, virtual_ip).await?;
-                    (index, gateway)
+                    crate::tun_routes::wait_for_address(index, virtual_ip.into()).await?;
+                    if let Some((v6, _)) = tun_v6 {
+                        crate::tun_routes::wait_for_address(index, v6.into()).await?;
+                    }
+                    (index, gateway, if use_ipv6 { gateway_ipv6 } else { None })
                 };
                 #[cfg(target_os = "macos")]
-                let interface = (device.index()?, gateway);
+                let interface = (device.index()?, gateway, if use_ipv6 { gateway_ipv6 } else { None });
                 #[cfg(target_os = "linux")]
-                let interface = &device.name()?[..];
+                let interface = {
+                    let _ = gateway_ipv6;
+                    &device.name()?[..]
+                };
                 let mut routes = crate::tun_routes::Routes::new(interface, &tun_config.routes, direct, forced, full_unknown)?;
                 // Keep the macOS point-to-point peer reachable on its kernel host route.
                 #[cfg(target_os = "macos")]
-                routes.pin(gateway.into())?;
-                for address in split.server_ipv4_exceptions().await.into_iter().chain(upstream_ips.iter().copied()) {
+                {
+                    routes.pin(gateway.into())?;
+                    if let Some(gw6) = gateway_ipv6.filter(|_| use_ipv6) {
+                        routes.pin(gw6.into())?;
+                    }
+                }
+                for address in split.server_exceptions().await.into_iter().chain(upstream_ips.iter().copied()) {
                     routes.pin(address)?;
                 }
                 routes.activate()?;

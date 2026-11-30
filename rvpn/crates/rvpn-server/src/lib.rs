@@ -41,6 +41,10 @@ mod tun_writer {
             &self,
             client_id: String,
         ) -> Pin<Box<dyn std::future::Future<Output = Result<IpAddr>> + Send + '_>>;
+        fn allocate_ips(
+            &self,
+            client_id: String,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(IpAddr, Option<IpAddr>)>> + Send + '_>>;
     }
 
     // Implement TunWriter for Arc<T> where T: TunWriter
@@ -71,6 +75,12 @@ mod tun_writer {
             client_id: String,
         ) -> Pin<Box<dyn std::future::Future<Output = Result<IpAddr>> + Send + '_>> {
             (**self).allocate_ip(client_id)
+        }
+        fn allocate_ips(
+            &self,
+            client_id: String,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(IpAddr, Option<IpAddr>)>> + Send + '_>> {
+            (**self).allocate_ips(client_id)
         }
     }
 
@@ -118,6 +128,16 @@ mod tun_writer {
                 ts.allocate_ip(&client_id).await
             })
         }
+        fn allocate_ips(
+            &self,
+            client_id: String,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(IpAddr, Option<IpAddr>)>> + Send + '_>> {
+            let client_id = client_id.clone();
+            Box::pin(async move {
+                let ts = self.read().await;
+                ts.allocate_ips(&client_id).await
+            })
+        }
     }
 
     // Implement TunWriter for the actual TunServer
@@ -158,6 +178,15 @@ mod tun_writer {
             Box::pin(async move {
                 let ts = self;
                 ts.allocate_ip(&client_id).await
+            })
+        }
+        fn allocate_ips(
+            &self,
+            client_id: String,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(IpAddr, Option<IpAddr>)>> + Send + '_>> {
+            Box::pin(async move {
+                let ts = self;
+                ts.allocate_ips(&client_id).await
             })
         }
     }
