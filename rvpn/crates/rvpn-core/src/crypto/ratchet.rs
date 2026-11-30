@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use lru::LruCache;
 use std::num::NonZeroUsize;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::cipher::{Cipher, NONCE_SIZE};
 use super::{EphemeralKey, SharedSecret};
@@ -20,15 +20,14 @@ pub const MAX_SKIP: usize = 1000;
 /// Maximum plaintext message size (1MB) to prevent memory exhaustion
 pub const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 
-/// Canonical skipped-key cache identifier `(remote_dh_bytes, message_number)`.
-fn skipped_key_id(dh_public: Option<[u8; 32]>, message_number: u32) -> (Vec<u8>, u32) {
-    (
-        dh_public.map(|k| k.to_vec()).unwrap_or_default(),
-        message_number,
-    )
+/// Canonical skipped-key cache identifier `(remote_dh_public, message_number)`.
+/// Stored purely on the stack (zero heap allocation per lookup).
+#[inline]
+fn skipped_key_id(dh_public: Option<[u8; 32]>, message_number: u32) -> (Option<[u8; 32]>, u32) {
+    (dh_public, message_number)
 }
 
-struct SkippedKeys(LruCache<(Vec<u8>, u32), [u8; MESSAGE_KEY_SIZE]>);
+struct SkippedKeys(LruCache<(Option<[u8; 32]>, u32), Zeroizing<[u8; MESSAGE_KEY_SIZE]>>);
 
 impl SkippedKeys {
     fn new(cap: NonZeroUsize) -> Self {
@@ -37,7 +36,7 @@ impl SkippedKeys {
 }
 
 impl std::ops::Deref for SkippedKeys {
-    type Target = LruCache<(Vec<u8>, u32), [u8; MESSAGE_KEY_SIZE]>;
+    type Target = LruCache<(Option<[u8; 32]>, u32), Zeroizing<[u8; MESSAGE_KEY_SIZE]>>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -231,7 +230,6 @@ impl DoubleRatchet {
         }
 
         let target_number = message.header.message_number;
-        let current_number = self.recv_message_number;
         let associated_data = &[message.header.payload_type];
 
         if !self.skipped_keys.is_empty() {
@@ -245,12 +243,6 @@ impl DoubleRatchet {
             }
         }
 
-        if target_number < current_number {
-            return Err(crate::Error::DecryptionFailed(
-                format!("Message too old: target={}, current={}", target_number, current_number)
-            ));
-        }
-
         if let (Some(remote_dh), Some(current_remote)) = (message.header.dh_public, self.remote_dh_key) {
             if current_remote != remote_dh {
                 self.skip_message_keys(message.header.previous_chain_length)?;
@@ -258,6 +250,13 @@ impl DoubleRatchet {
             }
         } else if message.header.dh_public.is_some() && self.remote_dh_key.is_none() {
             self.remote_dh_key = message.header.dh_public;
+        }
+
+        let current_number = self.recv_message_number;
+        if target_number < current_number {
+            return Err(crate::Error::DecryptionFailed(
+                format!("Message too old: target={}, current={}", target_number, current_number)
+            ));
         }
 
         if target_number > current_number {
@@ -301,7 +300,6 @@ impl DoubleRatchet {
         }
 
         let target_number = message.header.message_number;
-        let current_number = self.recv_message_number;
         let associated_data = &[message.header.payload_type];
 
         // Only construct the skipped-key lookup key (which allocates a Vec for
@@ -319,12 +317,6 @@ impl DoubleRatchet {
             }
         }
 
-        if target_number < current_number {
-            return Err(crate::Error::DecryptionFailed(
-                format!("Message too old: target={}, current={}", target_number, current_number)
-            ));
-        }
-
         if let (Some(remote_dh), Some(current_remote)) = (message.header.dh_public, self.remote_dh_key) {
             if current_remote != remote_dh {
                 self.skip_message_keys(message.header.previous_chain_length)?;
@@ -332,6 +324,13 @@ impl DoubleRatchet {
             }
         } else if message.header.dh_public.is_some() && self.remote_dh_key.is_none() {
             self.remote_dh_key = message.header.dh_public;
+        }
+
+        let current_number = self.recv_message_number;
+        if target_number < current_number {
+            return Err(crate::Error::DecryptionFailed(
+                format!("Message too old: target={}, current={}", target_number, current_number)
+            ));
         }
 
         if target_number > current_number {
@@ -422,7 +421,6 @@ impl DoubleRatchet {
         }
 
         let target_number = message.header.message_number;
-        let current_number = self.recv_message_number;
         
         // Use payload type from header as associated data
         let associated_data = &[message.header.payload_type];
@@ -436,14 +434,8 @@ impl DoubleRatchet {
             }
         }
         
-        // Check for old messages that we can't decrypt anymore
-        if target_number < current_number {
-            return Err(crate::Error::DecryptionFailed(
-                format!("Message too old: target={}, current={}", target_number, current_number)
-            ));
-        }
-        
-        // Check if we need to perform a DH ratchet step
+        // Check if we need to perform a DH ratchet step BEFORE comparing message numbers,
+        // because a DH ratchet step resets recv_message_number to 0.
         if let (Some(remote_dh), Some(current_remote)) = (message.header.dh_public, self.remote_dh_key) {
             if current_remote != remote_dh {
                 // DH ratchet step - skip remaining messages in current chain
@@ -453,6 +445,15 @@ impl DoubleRatchet {
         } else if message.header.dh_public.is_some() && self.remote_dh_key.is_none() {
             // First message: store the remote DH key for future ratchet steps
             self.remote_dh_key = message.header.dh_public;
+        }
+
+        let current_number = self.recv_message_number;
+
+        // Check for old messages that we can't decrypt anymore
+        if target_number < current_number {
+            return Err(crate::Error::DecryptionFailed(
+                format!("Message too old: target={}, current={}", target_number, current_number)
+            ));
         }
         
         // Handle future messages (out-of-order): skip ahead and store keys
@@ -501,7 +502,7 @@ impl DoubleRatchet {
             // lookups match `skipped_key_id(message.header.dh_public, n)`.
             self.skipped_keys.put(
                 skipped_key_id(self.remote_dh_key, self.recv_message_number),
-                message_key,
+                Zeroizing::new(message_key),
             );
             
             current_ck = next_ck;
@@ -827,7 +828,7 @@ impl SplitRatchet {
             
             receiving.skipped_keys.put(
                 skipped_key_id(remote_dh_key, receiving.message_number),
-                message_key,
+                Zeroizing::new(message_key),
             );
             
             current_ck = next_ck;
@@ -901,7 +902,7 @@ impl SplitRatchet {
         send_message_number: u32,
         recv_message_number: u32,
         previous_chain_length: u32,
-        skipped_keys: LruCache<(Vec<u8>, u32), [u8; MESSAGE_KEY_SIZE]>,
+        skipped_keys: LruCache<(Option<[u8; 32]>, u32), Zeroizing<[u8; MESSAGE_KEY_SIZE]>>,
     ) -> Self {
         Self {
             root_key: std::sync::Arc::new(tokio::sync::Mutex::new(root_key)),
@@ -972,8 +973,15 @@ impl RatchetMessage {
             .map_err(|e| anyhow::anyhow!("RatchetMessage serialize: {}", e))
     }
 
-    /// Deserialize from wire bytes.
+    /// Deserialize from wire bytes (with pre-allocation size guard).
     pub fn from_bytes(data: &[u8]) -> anyhow::Result<Self> {
+        if data.len() > MAX_MESSAGE_SIZE + 128 {
+            return Err(anyhow::anyhow!(
+                "RatchetMessage wire frame too large: {} bytes (max {})",
+                data.len(),
+                MAX_MESSAGE_SIZE + 128
+            ));
+        }
         bincode::deserialize(data)
             .map_err(|e| anyhow::anyhow!("RatchetMessage deserialize: {}", e))
     }
@@ -1014,12 +1022,19 @@ impl<'a> RatchetMessageRef<'a> {
             cursor.read_exact(&mut b)?;
             b[0]
         };
-        let dh_public = if has_dh == 1 {
-            let mut key = [0u8; 32];
-            cursor.read_exact(&mut key)?;
-            Some(key)
-        } else {
-            None
+        let dh_public = match has_dh {
+            0 => None,
+            1 => {
+                let mut key = [0u8; 32];
+                cursor.read_exact(&mut key)?;
+                Some(key)
+            }
+            other => {
+                return Err(anyhow::anyhow!(
+                    "RatchetMessage invalid Option tag for dh_public: {}",
+                    other
+                ));
+            }
         };
 
         // message_number: u32 LE (4 bytes in bincode 1.x default config)
@@ -1064,7 +1079,8 @@ impl<'a> RatchetMessageRef<'a> {
 
 /// KDF for initial chain key derivation from shared secret (HKDF)
 fn kdf_init(shared_secret: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
-    let derived = super::hkdf_derive(&[], shared_secret, b"R-VPN-v1 DoubleRatchet Init", 64);
+    let mut derived = Zeroizing::new([0u8; 64]);
+    super::hkdf_derive_into(&[], shared_secret, b"R-VPN-v1 DoubleRatchet Init", &mut *derived);
     let mut ck1 = [0u8; 32];
     let mut ck2 = [0u8; 32];
     ck1.copy_from_slice(&derived[..32]);
@@ -1075,7 +1091,8 @@ fn kdf_init(shared_secret: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
 #[allow(dead_code)]
 /// KDF for root key (HKDF)
 fn kdf_rk(_rk: &[u8; 32], dh_out: &[u8; 32]) -> [u8; 32] {
-    let derived = super::hkdf_derive(&[], dh_out, b"R-VPN-v1 Root Key", 64);
+    let mut derived = Zeroizing::new([0u8; 64]);
+    super::hkdf_derive_into(&[], dh_out, b"R-VPN-v1 Root Key", &mut *derived);
     let mut result = [0u8; 32];
     result.copy_from_slice(&derived[..32]);
     result
@@ -1083,7 +1100,8 @@ fn kdf_rk(_rk: &[u8; 32], dh_out: &[u8; 32]) -> [u8; 32] {
 
 /// KDF for root key with two outputs
 fn kdf_rk_2(rk: &[u8; 32], dh_out: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
-    let derived = super::hkdf_derive(rk, dh_out, b"R-VPN-v1 Ratchet", 64);
+    let mut derived = Zeroizing::new([0u8; 64]);
+    super::hkdf_derive_into(rk, dh_out, b"R-VPN-v1 Ratchet", &mut *derived);
     let mut root_key = [0u8; 32];
     let mut chain_key = [0u8; 32];
     root_key.copy_from_slice(&derived[..32]);
@@ -1095,24 +1113,27 @@ fn kdf_rk_2(rk: &[u8; 32], dh_out: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
 fn kdf_ck(ck: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
-    
+
     type HmacSha256 = Hmac<Sha256>;
-    
+
+    // Pre-key HMAC once and clone its internal state to save key-schedule SHA-256 blocks
+    let base_mac = HmacSha256::new_from_slice(ck).expect("HMAC accepts any key");
+
     // Message key
-    let mut mac = HmacSha256::new_from_slice(ck).expect("HMAC accepts any key");
-    mac.update(&[0x01]);
-    let message_key = mac.finalize().into_bytes();
-    
+    let mut mac_mk = base_mac.clone();
+    mac_mk.update(&[0x01]);
+    let message_key = mac_mk.finalize().into_bytes();
+
     // Next chain key
-    let mut mac = HmacSha256::new_from_slice(ck).expect("HMAC accepts any key");
-    mac.update(&[0x02]);
-    let chain_key = mac.finalize().into_bytes();
-    
+    let mut mac_ck = base_mac;
+    mac_ck.update(&[0x02]);
+    let chain_key = mac_ck.finalize().into_bytes();
+
     let mut mk = [0u8; 32];
     let mut ck_out = [0u8; 32];
     mk.copy_from_slice(&message_key);
     ck_out.copy_from_slice(&chain_key);
-    
+
     (mk, ck_out)
 }
 

@@ -253,11 +253,10 @@ impl MultiplexedFrame {
 
         let flow_id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
 
-        // Split the buffer to get the frame data
-        let frame_buf = buf.split_to(total_len);
-
-        // Extract the payload from the frame (skip 6-byte header)
-        let payload = Bytes::copy_from_slice(&frame_buf[6..]);
+        // Split the buffer to get the frame data without copying the payload
+        let mut frame_buf = buf.split_to(total_len);
+        bytes::Buf::advance(&mut frame_buf, 6);
+        let payload = frame_buf.freeze();
 
         Ok(Some(Self { flow_id, payload }))
     }
@@ -313,6 +312,35 @@ pub fn parse_frames(data: &[u8]) -> (Vec<MultiplexedFrame>, usize) {
     (frames, pos)
 }
 
+/// Parse multiple frames from an owned `Bytes` buffer without copying payloads.
+///
+/// Each returned frame shares the underlying backing storage via `Bytes::slice`.
+pub fn parse_frames_bytes(data: Bytes) -> (Vec<MultiplexedFrame>, usize) {
+    let mut frames = Vec::new();
+    let mut pos = 0;
+
+    while pos + 6 <= data.len() {
+        let payload_len = u16::from_be_bytes([data[pos + 4], data[pos + 5]]) as usize;
+        let total_len = 6 + payload_len;
+
+        if pos + total_len > data.len() {
+            break;
+        }
+
+        let flow_id = u32::from_be_bytes([
+            data[pos],
+            data[pos + 1],
+            data[pos + 2],
+            data[pos + 3],
+        ]);
+        let payload = data.slice(pos + 6..pos + total_len);
+        frames.push(MultiplexedFrame { flow_id, payload });
+        pos += total_len;
+    }
+
+    (frames, pos)
+}
+
 /// Frame encoder/decoder for streaming
 #[derive(Debug, Default)]
 pub struct FrameCodec {
@@ -352,10 +380,11 @@ impl FrameCodec {
             return Ok(None);
         }
 
-        let frame_data = self.buffer.split_to(total_len);
+        let mut frame_data = self.buffer.split_to(total_len);
         let flow_id =
             u32::from_be_bytes([frame_data[0], frame_data[1], frame_data[2], frame_data[3]]);
-        let payload = Bytes::copy_from_slice(&frame_data[6..]);
+        bytes::Buf::advance(&mut frame_data, 6);
+        let payload = frame_data.freeze();
 
         Ok(Some(MultiplexedFrame { flow_id, payload }))
     }

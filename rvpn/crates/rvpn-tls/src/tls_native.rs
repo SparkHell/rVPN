@@ -46,6 +46,9 @@ fn enable_tcp_keepalive(tcp: TcpStream) -> Result<TcpStream> {
     socket
         .set_tcp_keepalive(&keepalive)
         .context("Failed to set TCP keepalive")?;
+    socket
+        .set_nodelay(true)
+        .context("Failed to set TCP_NODELAY")?;
 
     let std_tcp = std::net::TcpStream::from(socket);
     std_tcp
@@ -119,12 +122,11 @@ pub async fn connect_native(
     sni_hostname: Option<&str>,
 ) -> Result<NativeTlsStream> {
     let sni = sni_hostname.unwrap_or(host);
-    let addr = format!("{}:{}", host, port);
 
     // TCP connect + keepalive (parity with tls_boring / tls_rustls).
-    let tcp = TcpStream::connect(&addr)
+    let tcp = TcpStream::connect((host, port))
         .await
-        .with_context(|| format!("Failed to connect to {}", addr))?;
+        .with_context(|| format!("Failed to connect to {}:{}", host, port))?;
     let tcp = enable_tcp_keepalive(tcp).context("Failed to enable TCP keepalive")?;
 
     // Build native TLS connector with ALPN http/1.1.

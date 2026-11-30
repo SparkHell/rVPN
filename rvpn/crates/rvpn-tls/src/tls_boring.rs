@@ -221,6 +221,11 @@ fn build_chrome_connector_ext(
     builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
     builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
 
+    // Enable Chrome-style GREASE values and ClientHello extension permutation
+    // to match modern Chromium JA3/JA4 fingerprints.
+    builder.set_grease_enabled(true);
+    builder.set_permute_extensions(true);
+
     // ALPN: http/1.1 only.
     // Ideally we'd advertise h2 + http/1.1 to match Chrome, but tungstenite only
     // supports HTTP/1.1 WebSocket upgrades — if the server (nginx) negotiates h2,
@@ -325,12 +330,10 @@ pub async fn connect_chrome_like_with_resumption(
     sni_hostname: Option<&str>,
     resumption: Option<&ResumptionStore>,
 ) -> Result<ChromeTlsStream> {
-    let addr = format!("{}:{}", host, port);
-
-    // Connect TCP
-    let tcp = TcpStream::connect(&addr)
+    // Connect TCP (tuple form handles IPv4, bare IPv6 literals, and hostnames without allocation)
+    let tcp = TcpStream::connect((host, port))
         .await
-        .with_context(|| format!("Failed to connect to {}", addr))?;
+        .with_context(|| format!("Failed to connect to {}:{}", host, port))?;
     let sni = sni_hostname.unwrap_or(host);
     connect_boring_over_tcp(tcp, fingerprint, sni, resumption, None).await
 }

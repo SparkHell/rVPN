@@ -116,6 +116,7 @@ pub fn enable_tcp_keepalive(stream: TcpStream) -> std::io::Result<TcpStream> {
         .with_time(std::time::Duration::from_secs(60))
         .with_interval(std::time::Duration::from_secs(10));
     socket.set_tcp_keepalive(&keepalive)?;
+    let _ = socket.set_nodelay(true);
     let std_stream = std::net::TcpStream::from(socket);
     std_stream.set_nonblocking(true)?;
     TcpStream::from_std(std_stream)
@@ -371,10 +372,8 @@ async fn multiplexed_tunnel(proxy: &ProxyHandle) -> Result<(Arc<Socks5Tunnel>, b
                     }
                 };
 
-                // Give the tunnel a moment to detect early death
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 if !t.is_alive() {
-                    warn!("Tunnel died within 200ms of creation (attempt {}/{}), retrying",
+                    warn!("Tunnel died immediately after creation (attempt {}/{}), retrying",
                           attempt, MAX_TUNNEL_RETRIES);
                     last_err = Some(anyhow::anyhow!("Tunnel died immediately after creation"));
                     if attempt < MAX_TUNNEL_RETRIES {

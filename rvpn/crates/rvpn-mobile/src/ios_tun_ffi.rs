@@ -1561,21 +1561,19 @@ pub unsafe extern "C" fn rvpn_generate_identity() -> *mut c_char {
     // Generate new identity key
     let identity = IdentityKey::generate();
 
-    // Derive X25519 public key from Ed25519 verifying key bytes
-    let ed25519_pubkey_bytes = identity.verifying_key.to_bytes();
-    let x25519_pubkey =
-        x25519_dalek::PublicKey::from(ed25519_pubkey_bytes);
+    // Derive X25519 public key via RFC 8032 Edwards->Montgomery conversion
+    let x25519_pubkey = identity.x25519_public_key();
 
     // Format as: R-VPN-IDENTITY-v1\ned25519: <b64>\nx25519: <b64>\n<b64>\n
-    let content = format!(
+    let content = zeroize::Zeroizing::new(format!(
         "R-VPN-IDENTITY-v1\ned25519: {}\nx25519: {}\n{}\n",
         base64::engine::general_purpose::STANDARD.encode(identity.verifying_key.to_bytes()),
-        base64::engine::general_purpose::STANDARD.encode(x25519_pubkey.as_bytes()),
+        base64::engine::general_purpose::STANDARD.encode(x25519_pubkey),
         base64::engine::general_purpose::STANDARD.encode(identity.signing_key.to_bytes())
-    );
+    ));
 
     // Convert to C string
-    match CString::new(content) {
+    match CString::new(content.as_str()) {
         Ok(c_str) => c_str.into_raw(),
         Err(e) => {
             set_last_error(&format!("Failed to create identity string: {}", e));

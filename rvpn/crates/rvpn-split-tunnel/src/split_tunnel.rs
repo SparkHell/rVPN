@@ -323,10 +323,26 @@ impl SplitTunnel {
         if self.is_server_host(host).await {
             return Some((RoutingDecision::Bypass, false, SERVER_BYPASS_REASON));
         }
-        let host = host.trim_end_matches('.');
+        let trimmed = host.trim_end_matches('.');
         if !self.config.enabled {
             return Some((RoutingDecision::Tunnel, false, "分流已关闭"));
         }
+
+        // Normalize once (stack buffer for <=253B DNS names, avoiding heap allocation)
+        let mut stack_buf = [0u8; 253];
+        let owned_lower;
+        let host: &str = if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            trimmed
+        } else if trimmed.len() <= stack_buf.len() {
+            for (dst, &src) in stack_buf.iter_mut().zip(trimmed.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // Safe: ASCII lowercasing preserves UTF-8 validity
+            std::str::from_utf8(&stack_buf[..trimmed.len()]).unwrap_or(trimmed)
+        } else {
+            owned_lower = trimmed.to_ascii_lowercase();
+            &owned_lower
+        };
 
         let data = self.data.read().await;
 
@@ -387,25 +403,33 @@ impl SplitTunnel {
         (decision, reason, ips, false)
     }
 
-    /// Check if a domain matches any pattern in the set
+    /// Check if a domain matches any pattern in the set without heap allocations.
     /// Supports parent domain matching (e.g., "google.com" matches "www.google.com")
     fn matches_domain(host: &str, domains: &HashSet<String>) -> bool {
-        // Normalize host to lowercase for case-insensitive matching
-        let host = host.to_lowercase();
-        if domains.contains(&host) {
+        if domains.is_empty() {
+            return false;
+        }
+        let mut stack_buf = [0u8; 253];
+        let owned_lower;
+        let normalized: &str = if !host.bytes().any(|b| b.is_ascii_uppercase()) {
+            host
+        } else if host.len() <= stack_buf.len() {
+            for (dst, &src) in stack_buf.iter_mut().zip(host.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            std::str::from_utf8(&stack_buf[..host.len()]).unwrap_or(host)
+        } else {
+            owned_lower = host.to_ascii_lowercase();
+            &owned_lower
+        };
+
+        if domains.contains(normalized) {
             return true;
         }
 
-        // Check parent domains
-        let parts: Vec<&str> = host.split('.').collect();
-        for i in 1..parts.len() {
-            let parent = parts[i..].join(".");
-            if domains.contains(&parent) {
-                return true;
-            }
-        }
-
-        false
+        normalized
+            .match_indices('.')
+            .any(|(i, _)| domains.contains(&normalized[i + 1..]))
     }
 
     /// Resolve a hostname to IP addresses (uses cached DNS resolver)

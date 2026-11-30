@@ -598,12 +598,15 @@ async fn perform_handshake(
 
             match server_hello {
                 HandshakeMessage::ServerHello {
-                    ephemeral_key: _server_ephemeral,
+                    ephemeral_key: server_ephemeral_key,
                     identity_key: server_identity_key,
                     signed_prekey: server_signed_prekey,
                     prekey_signature: server_prekey_signature,
                 } => {
-                    // Use wire values for X3DH (see stream_relay.rs / ios_tun.rs).
+                    let server_ephemeral: [u8; 32] = server_ephemeral_key
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("Server ephemeral key has invalid length"))?;
                     let server_identity_key: [u8; 32] = server_identity_key
                         .as_slice()
                         .try_into()
@@ -616,6 +619,16 @@ async fn perform_handshake(
                         .as_slice()
                         .try_into()
                         .map_err(|_| anyhow::anyhow!("Prekey signature has invalid length"))?;
+
+                    // Enforce server identity key pin match against configured bundle
+                    if !rvpn_core::crypto::constant_time_eq(
+                        &server_identity_key,
+                        &server_bundle.identity_key,
+                    ) {
+                        anyhow::bail!(
+                            "DoH handshake: server identity key mismatch against configured prekey bundle"
+                        );
+                    }
 
                     let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(
                         &server_identity_key,
@@ -631,7 +644,7 @@ async fn perform_handshake(
 
                     let server_bundle_from_hello = X3DHPublicBundle {
                         identity_key: server_identity_key,
-                        identity_x25519_key: server_bundle.identity_x25519_key,
+                        identity_x25519_key: verifying_key.to_montgomery().to_bytes(),
                         signed_prekey: server_signed_prekey,
                         prekey_signature,
                         one_time_prekey: None,
@@ -643,9 +656,14 @@ async fn perform_handshake(
                         .agree(&server_bundle_from_hello)
                         .context("X3DH key agreement failed")?;
 
-                    // In X3DH, the server (Bob) doesn't generate an ephemeral key.
-                    // The _server_ephemeral field is empty - init_alice doesn't use this parameter.
-                    Ok(DoubleRatchet::init_alice(shared_secret, [0u8; 32]))
+                    let session_secret = rvpn_core::crypto::x3dh::mix_server_ephemeral(
+                        &shared_secret,
+                        &initiator.ephemeral_key.private_key.to_bytes(),
+                        &server_ephemeral,
+                    )
+                    .context("DoH handshake: ephemeral forward-secrecy mix failed")?;
+
+                    Ok(DoubleRatchet::init_alice(session_secret, server_ephemeral))
                 }
                 _ => Err(anyhow::anyhow!("Unexpected handshake message")),
             }

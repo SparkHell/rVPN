@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from 'react'
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Activity,
@@ -24,8 +24,6 @@ import {
   Wifi,
   X,
 } from 'lucide-react'
-import '@fontsource/inter/latin-600.css'
-import '@fontsource/inter/latin-800.css'
 import {
   bytes,
   clean,
@@ -1015,7 +1013,13 @@ function App() {
     request,
     pause,
     pausedReason,
+    auth,
+    authenticate,
   } = useControl()
+  const [authPassword, setAuthPassword] = useState('')
+  const [authConfirm, setAuthConfirm] = useState('')
+  const [authError, setAuthError] = useState('')
+  const [authBusy, setAuthBusy] = useState(false)
   const ruleFile = useRef<HTMLInputElement>(null)
   const [pendingImport, setPendingImport] = useState<ReturnType<
     typeof prepareRuleImport
@@ -1038,10 +1042,14 @@ function App() {
   } | null>(null)
   const [confirmReload, setConfirmReload] = useState(false)
   const [mobile, setMobile] = useState(false)
-  const dirty =
-    !!draft &&
-    !!base &&
-    JSON.stringify(clean(draft)) !== JSON.stringify(clean(base.config))
+  const baseCleanJson = useMemo(
+    () => (base ? JSON.stringify(clean(base.config)) : ''),
+    [base],
+  )
+  const dirty = useMemo(
+    () => !!draft && !!base && JSON.stringify(clean(draft)) !== baseCleanJson,
+    [draft, base, baseCleanJson],
+  )
   useEffect(() => {
     if (
       session &&
@@ -1253,6 +1261,84 @@ function App() {
           ),
       )
     : []
+  if (auth.required && !auth.authenticated) {
+    const isSetup = !auth.configured
+    const onSubmitAuth = async (e: React.FormEvent) => {
+      e.preventDefault()
+      setAuthError('')
+      if (authPassword.length < 6) {
+        setAuthError('密码长度至少需要 6 位')
+        return
+      }
+      if (isSetup && authPassword !== authConfirm) {
+        setAuthError('两次输入的密码不一致')
+        return
+      }
+      setAuthBusy(true)
+      try {
+        await authenticate(authPassword, isSetup)
+        setAuthPassword('')
+        setAuthConfirm('')
+      } catch (err) {
+        setAuthError(err instanceof Error ? err.message : '认证失败')
+      } finally {
+        setAuthBusy(false)
+      }
+    }
+    return (
+      <div className="auth-gate">
+        <form className="auth-card" onSubmit={onSubmitAuth}>
+          <div className="brand">
+            <span className="brand-mark">r</span>
+            <strong>
+              rVPN<span>CONTROL</span>
+            </strong>
+          </div>
+          <h2>{isSetup ? '首次远程访问：请设置控制面板密码' : '控制面板访问验证'}</h2>
+          <p className="auth-hint">
+            {isSetup
+              ? '当前面板监听非回环地址，请先设置访问密码（至少 6 位），后续访问需输入该密码。'
+              : '当前面板已启用密码保护，请输入密码继续。'}
+          </p>
+          {authError && (
+            <div className="notice error" role="alert">
+              <span>{authError}</span>
+            </div>
+          )}
+          <label className="auth-field">
+            <span>{isSetup ? '设置密码' : '访问密码'}</span>
+            <input
+              type="password"
+              autoFocus
+              value={authPassword}
+              onChange={(e) => setAuthPassword(e.target.value)}
+              placeholder="至少 6 位字符"
+            />
+          </label>
+          {isSetup && (
+            <label className="auth-field">
+              <span>确认密码</span>
+              <input
+                type="password"
+                value={authConfirm}
+                onChange={(e) => setAuthConfirm(e.target.value)}
+                placeholder="再次输入密码"
+              />
+            </label>
+          )}
+          <button
+            className="primary-button"
+            type="submit"
+            disabled={authBusy}
+            style={{ width: '100%', justifyContent: 'center' }}
+          >
+            {authBusy ? '提交中…' : isSetup ? '设置密码并进入' : '登录'}
+          </button>
+        </form>
+      </div>
+    )
+  }
+
   return (
     <div className="app-shell">
       <aside className={mobile ? 'sidebar mobile-open' : 'sidebar'}>
@@ -1388,17 +1474,19 @@ function App() {
           </div>
           {(notice || connectionError) && (
             <div
-              className={`notice ${notice?.error ? 'error' : ''}`}
-              role={notice?.error ? 'alert' : 'status'}
+              className={`notice ${notice ? (notice.error ? 'error' : '') : 'error'}`}
+              role={notice ? (notice.error ? 'alert' : 'status') : 'alert'}
             >
               <span>{notice?.text || connectionError}</span>
-              <button
-                className="icon-button"
-                aria-label="关闭提示"
-                onClick={() => setNotice(null)}
-              >
-                <X size={16} />
-              </button>
+              {notice && (
+                <button
+                  className="icon-button"
+                  aria-label="关闭提示"
+                  onClick={() => setNotice(null)}
+                >
+                  <X size={16} />
+                </button>
+              )}
             </div>
           )}
           {base?.pending_changes && (

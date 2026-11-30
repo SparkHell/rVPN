@@ -70,6 +70,9 @@ fn parse_ipv4(packet: &[u8]) -> Option<PacketInfo> {
     }
 
     let header_len = ((packet[0] & 0x0f) * 4) as usize;
+    if header_len < 20 || packet.len() < header_len {
+        return None;
+    }
     let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
     let protocol = Protocol::from(packet[9]);
 
@@ -136,20 +139,8 @@ fn parse_ipv6(packet: &[u8]) -> Option<PacketInfo> {
 }
 
 fn parse_ipv6_addr(bytes: &[u8]) -> Ipv6Addr {
-    let mut segments = [0u16; 8];
-    for i in 0..8 {
-        segments[i] = u16::from_be_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
-    }
-    Ipv6Addr::new(
-        segments[0],
-        segments[1],
-        segments[2],
-        segments[3],
-        segments[4],
-        segments[5],
-        segments[6],
-        segments[7],
-    )
+    let octets: [u8; 16] = bytes.try_into().expect("IPv6 address requires 16 bytes");
+    Ipv6Addr::from(octets)
 }
 
 /// Create IPv4 packet bytes

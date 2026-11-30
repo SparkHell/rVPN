@@ -8,7 +8,6 @@ pub mod config;
 #[cfg(not(target_os = "android"))]
 pub mod control_panel;
 pub mod dashboard;
-pub mod dns;
 #[cfg(not(target_os = "android"))]
 pub mod dns_proxy;
 #[cfg(windows)]
@@ -22,13 +21,8 @@ pub mod resolved_dns;
 #[cfg(target_os = "linux")]
 pub mod linux_dns;
 
-// These modules are temporarily unused in the Brook-style refactor
-// but kept for potential future use (metrics, etc.)
 #[allow(dead_code)]
 pub mod identity_verification;
-pub mod metrics;
-#[allow(dead_code)]
-pub mod stats;
 
 // Desktop-only modules — not compiled on Android (BoringSSL not available).
 #[cfg(not(target_os = "android"))]

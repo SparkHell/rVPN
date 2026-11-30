@@ -782,4 +782,4 @@ Report vulnerabilities privately to security@rvpn.org. See [SECURITY.md](SECURIT
 PDG Global Limited (Hong Kong)
 
 - Website: https://rvpn.org
-- GitHub: https://github.com/PDG-Global/rVPN-core
+- GitHub: https://github.com/SparkHell/rVPN (forked from https://github.com/PDG-Global/rVPN-core)

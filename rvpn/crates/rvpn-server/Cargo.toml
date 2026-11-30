@@ -69,8 +69,12 @@ ip_network_table.workspace = true
 # TUN interface
 tun-rs = { workspace = true, features = ["async"] }
 
+# Memory allocator (avoids glibc arena RSS bloat under multi-client Vec<u8> churn)
+mimalloc = { version = "0.1", default-features = false, optional = true }
+
 [features]
-default = []
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
 integration-tests = []
 
 [dev-dependencies]

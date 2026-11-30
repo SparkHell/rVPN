@@ -163,15 +163,17 @@ def parse_apnic(text: str) -> dict[str, list[str]]:
                 networks = [ipaddress.IPv6Network(f"{address}/{int(value)}", strict=False)]
             else:
                 continue
-            result[country].update(str(network) for network in networks)
+            result[country].update(networks)
         except (ValueError, ipaddress.AddressValueError):
             continue
     return {
-        country: sorted(networks, key=lambda cidr: (
-            ipaddress.ip_network(cidr).version,
-            int(ipaddress.ip_network(cidr).network_address),
-            ipaddress.ip_network(cidr).prefixlen,
-        ))
+        country: [
+            str(net)
+            for net in sorted(
+                networks,
+                key=lambda net: (net.version, int(net.network_address), net.prefixlen),
+            )
+        ]
         for country, networks in result.items()
     }
 

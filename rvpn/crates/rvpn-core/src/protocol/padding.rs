@@ -3,7 +3,7 @@
 //! Implements packet padding to 1KB boundaries and constant-rate mode
 //! to obfuscate traffic patterns and resist traffic analysis attacks.
 
-use rand::{Rng, RngCore, SeedableRng};
+use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 
 /// Padding mode for traffic shaping
@@ -132,17 +132,45 @@ pub fn pad_packet(data: &[u8]) -> Result<Vec<u8>, PaddingError> {
     // Copy original data
     result.extend_from_slice(data);
 
-    // Add random padding directly into the result buffer
+    // Zero-fill padding bytes. Padded packets are always encrypted with
+    // ChaCha20-Poly1305 AEAD immediately afterward, so zero-filled padding is
+    // computationally indistinguishable from random bytes on the wire while
+    // avoiding per-packet OS entropy syscalls and stream-cipher work.
     if padding_len > 0 {
         let old_len = result.len();
         result.resize(old_len + padding_len, 0);
-        rand::rngs::StdRng::from_entropy().fill_bytes(&mut result[old_len..]);
     }
 
     // Encode padding length in last 2 bytes
     result.extend_from_slice(&(padding_len as u16).to_be_bytes());
 
     Ok(result)
+}
+
+/// Pad a packet in-place to the next 1KB boundary (capped at 16KB).
+///
+/// Reuses the caller's `Vec<u8>` buffer to avoid per-packet heap allocations.
+pub fn pad_packet_in_place(buf: &mut Vec<u8>) -> Result<(), PaddingError> {
+    if buf.is_empty() {
+        buf.resize(PADDING_BLOCK_SIZE, 0);
+        let padding_len = (PADDING_BLOCK_SIZE - 2) as u16;
+        buf[PADDING_BLOCK_SIZE - 2..].copy_from_slice(&padding_len.to_be_bytes());
+        return Ok(());
+    }
+
+    let data_len = buf.len();
+    let blocks = (data_len + 2).div_ceil(PADDING_BLOCK_SIZE);
+    let target_size = (blocks * PADDING_BLOCK_SIZE).min(MAX_PADDED_SIZE);
+    let max_data_len = target_size.saturating_sub(2);
+
+    if data_len > max_data_len {
+        return Err(PaddingError::DataTooLarge { data_len, max_len: max_data_len });
+    }
+
+    let padding_len = max_data_len.saturating_sub(data_len);
+    buf.resize(data_len + padding_len, 0);
+    buf.extend_from_slice(&(padding_len as u16).to_be_bytes());
+    Ok(())
 }
 
 /// Remove padding from a packet
@@ -194,6 +222,13 @@ pub fn unpad_packet_slice(data: &[u8]) -> Result<&[u8], PaddingError> {
     Ok(&data[..data.len() - 2 - padding_len])
 }
 
+/// Remove padding from a packet in-place by truncating the buffer.
+pub fn unpad_packet_in_place(data: &mut Vec<u8>) -> Result<(), PaddingError> {
+    let unpadded_len = unpad_packet_slice(data)?.len();
+    data.truncate(unpadded_len);
+    Ok(())
+}
+
 /// Generate a dummy padding packet
 ///
 /// Creates a packet with random data that can be sent as padding.
@@ -202,7 +237,7 @@ pub fn unpad_packet_slice(data: &[u8]) -> Result<&[u8], PaddingError> {
 /// # Returns
 /// A dummy packet with padding length encoded
 pub fn generate_dummy_packet() -> Vec<u8> {
-    let mut rng = rand::rngs::StdRng::from_entropy();
+    let mut rng = rand::thread_rng();
 
     // Random size between min and max
     let size = rng.gen_range(MIN_DUMMY_SIZE..=MAX_DUMMY_SIZE);
@@ -212,7 +247,8 @@ pub fn generate_dummy_packet() -> Vec<u8> {
     rng.fill_bytes(&mut data);
 
     // Pad to 1KB boundary (always succeeds since size <= MAX_DUMMY_SIZE <= MAX_PADDED_SIZE)
-    pad_packet(&data).expect("dummy packet size always within limits")
+    pad_packet_in_place(&mut data).expect("dummy packet size always within limits");
+    data
 }
 
 /// Calculate the padded size for a given data length

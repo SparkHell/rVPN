@@ -140,18 +140,18 @@ impl DnsUpstreams {
                         let socket = UdpSocket::bind(bind).await?;
                         socket.connect(address).await?;
                         socket.send(query).await?;
-                        let mut response = vec![0u8; 65535];
+                        let mut buf = [0u8; 4096];
                         let len = tokio::time::timeout(
                             Duration::from_secs(3),
-                            socket.recv(&mut response),
+                            socket.recv(&mut buf),
                         )
                         .await??;
-                        response.truncate(len);
+                        let response = &buf[..len];
                         anyhow::ensure!(
                             len >= 12 && response[..2] == query[..2] && response[2] & 0x80 != 0,
                             "Invalid UDP DNS response"
                         );
-                        Ok(response)
+                        Ok(response.to_vec())
                     }
                     .await
                 }
@@ -817,8 +817,9 @@ impl DnsResolver {
         if !self.cache_enabled {
             return None;
         }
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
         let cache = self.cache.read().await;
-        if let Some(entry) = cache.get(host) {
+        if let Some(entry) = cache.get(&key).or_else(|| cache.get(host)) {
             if entry.cached_at.elapsed() < entry.ttl {
                 if entry.failed {
                     return None;
@@ -838,8 +839,9 @@ impl DnsResolver {
         if !self.cache_enabled {
             return None;
         }
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
         let cache = self.cache.read().await;
-        if let Some(entry) = cache.get(host) {
+        if let Some(entry) = cache.get(&key).or_else(|| cache.get(host)) {
             if entry.failed {
                 return None;
             }
@@ -860,20 +862,39 @@ impl DnsResolver {
     }
 
     /// Store IPs with a specific TTL.
+    ///
+    /// Empty IP lists are ignored so an empty AAAA/NODATA response never wipes
+    /// out previously cached A records (and vice versa). When a live entry
+    /// already exists for the other address family, both families are merged.
     pub async fn store_with_ttl(&self, host: &str, ips: Vec<IpAddr>, ttl: Duration) {
-        if !self.cache_enabled {
+        if !self.cache_enabled || ips.is_empty() {
             return;
         }
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        let mut cache = self.cache.write().await;
+        self.evict_if_needed(&mut cache).await;
+
+        let now = Instant::now();
+        let mut merged = ips;
+        if let Some(existing) = cache.get(&key) {
+            if !existing.failed && existing.cached_at.elapsed() < existing.ttl {
+                let has_v4 = merged.iter().any(|ip| ip.is_ipv4());
+                let has_v6 = merged.iter().any(|ip| ip.is_ipv6());
+                for &old_ip in &existing.ips {
+                    if (old_ip.is_ipv4() && !has_v4) || (old_ip.is_ipv6() && !has_v6) {
+                        merged.push(old_ip);
+                    }
+                }
+            }
+        }
+
         let entry = DnsEntry {
-            ips,
-            cached_at: Instant::now(),
+            ips: merged,
+            cached_at: now,
             ttl,
             failed: false,
         };
-
-        let mut cache = self.cache.write().await;
-        self.evict_if_needed(&mut cache).await;
-        cache.insert(host.to_string(), entry);
+        cache.insert(key, entry);
     }
 
     /// Start a background task that periodically cleans expired cache entries.

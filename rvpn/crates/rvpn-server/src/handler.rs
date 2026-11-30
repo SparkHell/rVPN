@@ -77,7 +77,11 @@ async fn connect_fastest(
             biased;
             Some(result) = pending.join_next(), if !pending.is_empty() => {
                 match result {
-                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Ok(stream)) => {
+                        let stream: TcpStream = stream;
+                        let _ = stream.set_nodelay(true);
+                        return Ok(stream);
+                    }
                     Ok(Err(error)) => last_error = Some(error),
                     Err(error) => last_error = Some(std::io::Error::other(error)),
                 }
@@ -565,17 +569,29 @@ impl VpnHandler {
                         }
                     };
 
+                // Generate fresh server ephemeral key for two-sided inner forward secrecy
+                let server_ephemeral = rvpn_core::crypto::EphemeralKey::generate();
+                let session_secret = match rvpn_core::crypto::x3dh::mix_server_ephemeral(
+                    &shared_secret,
+                    &server_ephemeral.private_key.to_bytes(),
+                    &client_ephemeral,
+                ) {
+                    Ok(secret) => secret,
+                    Err(e) => {
+                        info!("Ephemeral forward-secrecy mix failed from {}: {}", peer_addr, e);
+                        return Ok(None);
+                    }
+                };
+
                 info!("X3DH handshake successful from {}", peer_addr);
 
                 // Initialize Double Ratchet as Bob (responder)
-                let ratchet = DoubleRatchet::init_bob(shared_secret);
+                let ratchet = DoubleRatchet::init_bob(session_secret);
 
-                // Send ServerHello response
-                // Note: Server doesn't generate an ephemeral key in X3DH - only the client does.
-                // The ephemeral_key field is kept for protocol compatibility but is empty.
+                // Send ServerHello response with fresh server ephemeral public key
                 let public_bundle = responder.get_public_bundle();
                 let response = HandshakeMessage::ServerHello {
-                    ephemeral_key: Vec::new(),
+                    ephemeral_key: server_ephemeral.public_key.to_bytes().to_vec(),
                     signed_prekey: public_bundle.signed_prekey.to_vec(),
                     prekey_signature: public_bundle.prekey_signature.to_vec(),
                     identity_key: public_bundle.identity_key.to_vec(),
@@ -1356,10 +1372,12 @@ impl RateLimiter {
 
         let now = Instant::now();
 
-        // Lazy cleanup: remove stale entries older than 60 seconds
-        self.requests.retain(|_, (_, start)| {
-            now.duration_since(*start).as_secs() < 60
-        });
+        // Periodic/threshold cleanup: avoid O(N) full-map scan on every single handshake
+        if self.requests.len() >= 1024 {
+            self.requests.retain(|_, (_, start)| {
+                now.duration_since(*start).as_secs() < 60
+            });
+        }
 
         if let Some((count, start)) = self.requests.get_mut(ip) {
             let elapsed = now.duration_since(*start);
@@ -3155,17 +3173,31 @@ where
                         }
                     };
 
+                // Generate fresh server ephemeral key for two-sided inner forward secrecy
+                let server_ephemeral = rvpn_core::crypto::EphemeralKey::generate();
+                let session_secret = match rvpn_core::crypto::x3dh::mix_server_ephemeral(
+                    &shared_secret,
+                    &server_ephemeral.private_key.to_bytes(),
+                    &client_ephemeral,
+                ) {
+                    Ok(secret) => secret,
+                    Err(e) => {
+                        info!("Ephemeral forward-secrecy mix failed from {}: {}", self.peer_addr, e);
+                        return Ok(None);
+                    }
+                };
+
                 info!("X3DH handshake successful from {}", self.peer_addr);
 
                 // Initialize Double Ratchet as Bob (responder)
                 info!("Initializing DoubleRatchet as Bob for {}", self.peer_addr);
-                let ratchet = DoubleRatchet::init_bob(shared_secret);
+                let ratchet = DoubleRatchet::init_bob(session_secret);
 
-                // Send ServerHello response
+                // Send ServerHello response with fresh server ephemeral public key
                 info!("Preparing ServerHello for {}", self.peer_addr);
                 let public_bundle = responder.get_public_bundle();
                 let response = HandshakeMessage::ServerHello {
-                    ephemeral_key: Vec::new(),
+                    ephemeral_key: server_ephemeral.public_key.to_bytes().to_vec(),
                     signed_prekey: public_bundle.signed_prekey.to_vec(),
                     prekey_signature: public_bundle.prekey_signature.to_vec(),
                     identity_key: public_bundle.identity_key.to_vec(),
@@ -3568,7 +3600,9 @@ where
         peer_addr: SocketAddr,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
+            const WINDOW_UPDATE_THRESHOLD: u32 = 65536;
             let mut write_failed = false;
+            let mut unacked: u32 = 0;
             while let Some(data) = to_target_rx.recv().await {
                 let n = data.len();
                 if let Err(e) = write_half.write_all(&data).await {
@@ -3579,17 +3613,21 @@ where
                     write_failed = true;
                     break;
                 }
-                // Grant the client credits for the bytes just consumed.
-                if control_tx
-                    .send(ControlMessage::WindowUpdate {
-                        flow_id,
-                        window_size: n as u32,
-                    })
-                    .await
-                    .is_err()
-                {
-                    // Session is gone — nothing left to do.
-                    return;
+                unacked = unacked.saturating_add(n as u32);
+                // Coalesce WindowUpdate frames: flush when threshold reached or channel drained
+                if unacked >= WINDOW_UPDATE_THRESHOLD || to_target_rx.is_empty() {
+                    let grant = std::mem::take(&mut unacked);
+                    if control_tx
+                        .send(ControlMessage::WindowUpdate {
+                            flow_id,
+                            window_size: grant,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        // Session is gone — nothing left to do.
+                        return;
+                    }
                 }
             }
 
@@ -3635,46 +3673,37 @@ where
         peer_addr: SocketAddr,
         _elapsed: Duration,
     ) -> Result<Vec<(u32, Bytes, u8)>> {
-        let message = RatchetMessage::from_bytes(data)
+        let message = rvpn_core::crypto::RatchetMessageRef::from_bytes(data)
             .map_err(|e| anyhow::anyhow!("Failed to deserialize RatchetMessage: {}", e))?;
 
         let aad_byte = message.header.payload_type;
-        let aad: &[u8] = match aad_byte {
-            0x00 => &[0x00],
-            0x01 => &[0x01],
-            0x02 => &[0x02],
-            0x03 => &[0x03],
-            0x04 => &[0x04],
-            0x05 => &[0x05],
-            0x06 => &[0x06],
-            0x07 => &[0x07],
-            0x08 => &[0x08],
-            0x09 => &[0x09],
-            0x0A => &[0x0A],
-            0x0B => &[0x0B],
-            0x0C => &[0x0C],
-            _ => return Err(anyhow::anyhow!("Unknown payload type: {}", aad_byte)),
-        };
+        if aad_byte > 0x0C {
+            return Err(anyhow::anyhow!("Unknown payload type: {}", aad_byte));
+        }
+        let aad = [aad_byte];
 
-        let decrypted = ratchet
-            .decrypt(&message, aad)
+        let mut plaintext = Vec::with_capacity(message.ciphertext.len());
+        ratchet
+            .decrypt_to_ref(&message, &aad, &mut plaintext)
             .map_err(|e| anyhow::anyhow!("Decryption failed: {}", e))?;
 
-        let plaintext = rvpn_core::protocol::padding::unpad_packet(&decrypted)
+        rvpn_core::protocol::padding::unpad_packet_in_place(&mut plaintext)
             .map_err(|e| anyhow::anyhow!("Unpad failed: {}", e))?;
 
         if plaintext.is_empty() {
             return Err(anyhow::anyhow!("Decrypted plaintext is empty"));
         }
 
-        let (frames, consumed) = rvpn_core::protocol::multiplex::parse_frames(&plaintext);
+        let plaintext_len = plaintext.len();
+        let (frames, consumed) =
+            rvpn_core::protocol::multiplex::parse_frames_bytes(Bytes::from(plaintext));
         if frames.is_empty() {
             return Err(anyhow::anyhow!("No valid frames in decrypted plaintext"));
         }
-        if consumed != plaintext.len() {
+        if consumed != plaintext_len {
             tracing::warn!(
                 "FRAME: [#{:05}] Parsed {} bytes out of {} ({} frames); trailing data ignored",
-                frame_number, consumed, plaintext.len(), frames.len()
+                frame_number, consumed, plaintext_len, frames.len()
             );
         }
 
@@ -3725,7 +3754,7 @@ where
             Self::handle_control(payload, flows, tx, control_tx, peer_addr, dns_cache, tun_config, pending_flows, tcp_pool).await
         } else {
             // Data for existing flow
-            info!(
+            trace!(
                 "FRAME: [#{:05}] RECEIVED DATA frame for flow_id {} from {} after {:.3}s ({} bytes)",
                 frame_number, flow_id, peer_addr, elapsed.as_secs_f64(), payload.len()
             );
@@ -3739,8 +3768,8 @@ where
                 Self::handle_flow_data(flow_id, payload, flows, control_tx).await?;
             } else if tun_config.enabled {
                 // TUN mode: write packet directly to TUN interface
-                info!(
-                    "FRAME: [#{:05}] TUN mode: attempting to route {} bytes (tun_server is {})",
+                trace!(
+                    "FRAME: [#{:05}] TUN mode: routing {} bytes (tun_server is {})",
                     frame_number,
                     payload.len(),
                     if _tun_server.is_some() { "Some" } else { "None" }
@@ -3757,25 +3786,20 @@ where
                     }
                 };
 
-                let client_ip_str = match Self::extract_source_ip(payload) {
-                    Some(ip) => ip,
-                    None => {
-                        let preview: String = payload.iter().take(20)
-                            .map(|b| format!("{:02x}", b))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        warn!(
-                            "FRAME: [#{:05}] TUN mode: failed to extract source IP from packet (first 20 bytes: {})",
-                            frame_number, preview
+                if tracing::enabled!(tracing::Level::TRACE) {
+                    if let Some(client_ip_str) = Self::extract_source_ip(payload) {
+                        trace!(
+                            "FRAME: [#{:05}] TUN mode: writing {} bytes to TUN (client IP: {})",
+                            frame_number, payload.len(), client_ip_str
                         );
-                        return Err(anyhow::anyhow!("TUN mode: cannot extract source IP from packet"));
                     }
-                };
-
-                info!(
-                    "FRAME: [#{:05}] TUN mode: writing {} bytes to TUN (client IP: {})",
-                    frame_number, payload.len(), client_ip_str
-                );
+                } else if payload.len() < 20 || !matches!(payload[0] >> 4, 4 | 6) {
+                    warn!(
+                        "FRAME: [#{:05}] TUN mode: invalid IP packet header ({} bytes)",
+                        frame_number, payload.len()
+                    );
+                    return Err(anyhow::anyhow!("TUN mode: invalid IP packet header"));
+                }
 
                 if let Err(e) = ts.write_to_tun(payload).await {
                     error!(
@@ -3784,23 +3808,36 @@ where
                     );
                     return Err(e);
                 }
-                info!(
+                trace!(
                     "FRAME: [#{:05}] Successfully wrote packet to TUN",
                     frame_number
                 );
             } else {
                 // Unknown flow — may be data that arrived before CreateFlow was processed
-                // (0-RTT optimization). Buffer it for later.
-                debug!(
+                // (0-RTT optimization). Buffer it with bounded capacity to prevent OOM.
+                const MAX_PENDING_FLOWS: usize = 256;
+                const MAX_PENDING_FRAMES_PER_FLOW: usize = 100;
+                trace!(
                     "FRAME: [#{:05}] DATA frame for unknown flow {} — buffering",
                     frame_number, flow_id
                 );
                 let mut pending = pending_flows.lock().await;
-                pending.entry(flow_id).or_default().push((
-                    payload.to_vec(),
-                    frame_number,
-                    elapsed,
-                ));
+                if pending.contains_key(&flow_id) || pending.len() < MAX_PENDING_FLOWS {
+                    let entry = pending.entry(flow_id).or_default();
+                    if entry.len() < MAX_PENDING_FRAMES_PER_FLOW {
+                        entry.push((payload.to_vec(), frame_number, elapsed));
+                    } else {
+                        debug!(
+                            "FRAME: [#{:05}] Dropping pending frame for flow {}: per-flow buffer full",
+                            frame_number, flow_id
+                        );
+                    }
+                } else {
+                    debug!(
+                        "FRAME: [#{:05}] Dropping pending frame for flow {}: max pending flows ({}) reached",
+                        frame_number, flow_id, MAX_PENDING_FLOWS
+                    );
+                }
             }
             Ok(())
         }
@@ -4358,11 +4395,27 @@ impl DnsHandler {
                         }
                     };
 
-                let ratchet = DoubleRatchet::init_bob(shared_secret);
+                let server_ephemeral = rvpn_core::crypto::EphemeralKey::generate();
+                let session_secret = match rvpn_core::crypto::x3dh::mix_server_ephemeral(
+                    &shared_secret,
+                    &server_ephemeral.private_key.to_bytes(),
+                    &client_ephemeral,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        warn!(
+                            "DNS handler: ephemeral forward-secrecy mix failed for {}: {}",
+                            peer_addr, e
+                        );
+                        return Ok(None);
+                    }
+                };
+
+                let ratchet = DoubleRatchet::init_bob(session_secret);
 
                 let public_bundle = responder.get_public_bundle();
                 let server_hello = HandshakeMessage::ServerHello {
-                    ephemeral_key: Vec::new(),
+                    ephemeral_key: server_ephemeral.public_key.to_bytes().to_vec(),
                     signed_prekey: public_bundle.signed_prekey.to_vec(),
                     prekey_signature: public_bundle.prekey_signature.to_vec(),
                     identity_key: public_bundle.identity_key.to_vec(),

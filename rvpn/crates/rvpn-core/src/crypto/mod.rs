@@ -4,7 +4,7 @@ pub use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::SeedableRng;
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub mod cipher;
 pub mod ratchet;
@@ -17,9 +17,8 @@ pub use ratchet::{DoubleRatchet, RatchetMessage, RatchetMessageRef, MessageHeade
 /// Ed25519 identity key pair
 ///
 /// # Security
-/// This type implements `ZeroizeOnDrop` to ensure private key material is cleared
-/// from memory when the key is dropped. The `Clone` implementation temporarily
-/// duplicates key material in memory — avoid cloning in hot paths.
+/// `ed25519_dalek::SigningKey` (with the `zeroize` feature enabled) clears its
+/// secret scalar on drop. We also implement `ZeroizeOnDrop` as a marker.
 #[derive(Clone)]
 pub struct IdentityKey {
     /// Private signing key
@@ -30,11 +29,16 @@ pub struct IdentityKey {
 
 impl zeroize::Zeroize for IdentityKey {
     fn zeroize(&mut self) {
-        // ed25519-dalek's SigningKey does not implement Zeroize.
-        // Replace with a freshly generated random key to overwrite memory.
-        let mut rng = rand::rngs::OsRng;
-        self.signing_key = SigningKey::generate(&mut rng);
+        // Overwrite with an all-zero signing key (no OS RNG syscall needed;
+        // ed25519_dalek::SigningKey::Drop zeroizes the previous secret bytes).
+        self.signing_key = SigningKey::from_bytes(&[0u8; 32]);
         self.verifying_key = self.signing_key.verifying_key();
+    }
+}
+
+impl Drop for IdentityKey {
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }
 
@@ -62,7 +66,7 @@ impl IdentityKey {
     pub fn load(path: &std::path::Path) -> crate::Result<Self> {
         use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
-        let content = std::fs::read_to_string(path)?;
+        let content = Zeroizing::new(std::fs::read_to_string(path)?);
         let lines: Vec<&str> = content.lines().collect();
 
         if lines.is_empty() || lines[0] != "R-VPN-IDENTITY-v1" {
@@ -71,23 +75,25 @@ impl IdentityKey {
 
         // New format: 4 lines with prefixed key types
         // R-VPN-IDENTITY-v1\ned25519: <b64>\nx25519: <b64>\n<b64_signing>\n
-        let signing_key_bytes = if lines.len() >= 4 && lines[1].starts_with("ed25519:") {
-            let key_b64 = &lines[1]["ed25519:".len()..].trim();
-            let _ = BASE64.decode(key_b64)?; // validate ed25519 key
-            BASE64.decode(lines[3].trim())?
-        } else if lines.len() >= 3 {
-            // Old format: 3 lines, signing key is on line 2
-            BASE64.decode(lines[2].trim())?
-        } else {
-            return Err(crate::Error::InvalidKey(
-                "Invalid identity key file: too few lines".to_string(),
-            ));
-        };
+        let signing_key_bytes = Zeroizing::new(
+            if lines.len() >= 4 && lines[1].starts_with("ed25519:") {
+                let key_b64 = &lines[1]["ed25519:".len()..].trim();
+                let _ = BASE64.decode(key_b64)?; // validate ed25519 key
+                BASE64.decode(lines[3].trim())?
+            } else if lines.len() >= 3 {
+                // Old format: 3 lines, signing key is on line 2
+                BASE64.decode(lines[2].trim())?
+            } else {
+                return Err(crate::Error::InvalidKey(
+                    "Invalid identity key file: too few lines".to_string(),
+                ));
+            },
+        );
 
-        let signing_key_array: [u8; 32] = signing_key_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| crate::Error::InvalidKey("Invalid signing key length".to_string()))?;
+        let signing_key_array = Zeroizing::new(
+            <[u8; 32]>::try_from(signing_key_bytes.as_slice())
+                .map_err(|_| crate::Error::InvalidKey("Invalid signing key length".to_string()))?,
+        );
 
         // Create signing key and derive verifying key from it
         let signing_key = SigningKey::from_bytes(&signing_key_array);
@@ -111,13 +117,10 @@ impl IdentityKey {
             .map_err(|e| crate::Error::Crypto(e.to_string()))
     }
 
-    /// Get the X25519 public key derived from this Ed25519 identity
-    /// This is used for X3DH key exchange
+    /// Get the X25519 public key derived from this Ed25519 identity per RFC 8032.
+    /// Matches `SigningKey::to_scalar_bytes()` via the birational Edwards->Montgomery map.
     pub fn x25519_public_key(&self) -> [u8; 32] {
-        use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-        let x25519_secret = X25519StaticSecret::from(self.signing_key.to_bytes());
-        let x25519_public = X25519PublicKey::from(&x25519_secret);
-        x25519_public.to_bytes()
+        self.verifying_key.to_montgomery().to_bytes()
     }
 
     /// Save identity key to file
@@ -191,14 +194,19 @@ pub struct PreKeyBundle {
 /// Shared secret derived from key exchange
 pub type SharedSecret = [u8; 32];
 
-/// Derive keys using HKDF-SHA256
-pub fn hkdf_derive(salt: &[u8], ikm: &[u8], info: &[u8], out_len: usize) -> Vec<u8> {
+/// Derive keys using HKDF-SHA256 directly into a caller-supplied buffer.
+pub fn hkdf_derive_into(salt: &[u8], ikm: &[u8], info: &[u8], okm: &mut [u8]) {
     use hkdf::Hkdf;
     use sha2::Sha256;
-    
+
     let hkdf = Hkdf::<Sha256>::new(Some(salt), ikm);
+    hkdf.expand(info, okm).expect("HKDF expand failed");
+}
+
+/// Derive keys using HKDF-SHA256
+pub fn hkdf_derive(salt: &[u8], ikm: &[u8], info: &[u8], out_len: usize) -> Vec<u8> {
     let mut okm = vec![0u8; out_len];
-    hkdf.expand(info, &mut okm).expect("HKDF expand failed");
+    hkdf_derive_into(salt, ikm, info, &mut okm);
     okm
 }
 

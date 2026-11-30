@@ -89,12 +89,23 @@ export function setPath(
   path: string[],
   value: unknown,
 ): Config {
-  const next = structuredClone(config)
-  let node: Record<string, unknown> = next
-  for (const key of path.slice(0, -1))
-    node = node[key] as Record<string, unknown>
-  node[path.at(-1)!] = value
-  return next
+  if (path.length === 0) return config
+  const update = (
+    node: Record<string, unknown>,
+    index: number,
+  ): Record<string, unknown> => {
+    const key = path[index]
+    if (index === path.length - 1) {
+      return { ...node, [key]: value }
+    }
+    const child = node[key]
+    const nextChild =
+      child && typeof child === 'object' && !Array.isArray(child)
+        ? update(child as Record<string, unknown>, index + 1)
+        : update({}, index + 1)
+    return { ...node, [key]: nextChild }
+  }
+  return update(config, 0) as Config
 }
 export function bytes(value = 0) {
   const units = ['B', 'KB', 'MB', 'GB', 'TB']

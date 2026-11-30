@@ -59,6 +59,7 @@ type WsStream = futures_util::stream::SplitStream<WebSocketStream<MaybeTlsStream
 /// maximum padded size to leave room for frame headers and padding length.
 const OUTGOING_BATCH_MAX_FRAMES: usize = 16;
 const OUTGOING_BATCH_MAX_BYTES: usize = 14 * 1024;
+#[allow(dead_code)]
 const OUTGOING_BATCH_TIMEOUT_MS: u64 = 5;
 
 /// Maximum packets stashed per secondary session while it connects (before
@@ -494,19 +495,17 @@ impl AndroidServerSession {
 
                 match server_hello {
                     HandshakeMessage::ServerHello {
-                        ephemeral_key: _server_ephemeral,
+                        ephemeral_key: server_ephemeral_key,
                         identity_key: server_identity_key,
                         signed_prekey: server_signed_prekey,
                         prekey_signature: server_prekey_signature,
                     } => {
                         tun_log!("[AndroidTun] Received ServerHello with ephemeral key");
 
-                        // Use wire values for X3DH. Ignoring them and running
-                        // agreement against the pre-loaded on-disk bundle
-                        // silently breaks every connection whenever the disk
-                        // copy drifts from what the server is actually running
-                        // (e.g. after any `rvpn-server prekey-bundle` run).
-                        // Mirrors the working pattern in ios_tun.rs.
+                        let server_ephemeral: [u8; 32] =
+                            server_ephemeral_key.as_slice().try_into().map_err(|_| {
+                                anyhow::anyhow!("Server ephemeral key has invalid length")
+                            })?;
                         let server_identity_key: [u8; 32] =
                             server_identity_key.as_slice().try_into().map_err(|_| {
                                 anyhow::anyhow!("Server identity key has invalid length")
@@ -519,6 +518,16 @@ impl AndroidServerSession {
                             .as_slice()
                             .try_into()
                             .map_err(|_| anyhow::anyhow!("Prekey signature has invalid length"))?;
+
+                        // Enforce server identity key pin match against configured bundle
+                        if !rvpn_core::crypto::constant_time_eq(
+                            &server_identity_key,
+                            &self.server_bundle.identity_key,
+                        ) {
+                            anyhow::bail!(
+                                "Server identity key mismatch against configured prekey bundle"
+                            );
+                        }
 
                         let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(
                             &server_identity_key,
@@ -535,7 +544,7 @@ impl AndroidServerSession {
 
                         let server_bundle_from_hello = X3DHPublicBundle {
                             identity_key: server_identity_key,
-                            identity_x25519_key: self.server_bundle.identity_x25519_key,
+                            identity_x25519_key: verifying_key.to_montgomery().to_bytes(),
                             signed_prekey: server_signed_prekey,
                             prekey_signature,
                             one_time_prekey: None,
@@ -547,12 +556,16 @@ impl AndroidServerSession {
                             .agree(&server_bundle_from_hello)
                             .context("X3DH key agreement failed")?;
 
-                        tun_log!("[AndroidTun] X3DH shared secret derived successfully");
+                        let session_secret = rvpn_core::crypto::x3dh::mix_server_ephemeral(
+                            &shared_secret,
+                            &initiator.ephemeral_key.private_key.to_bytes(),
+                            &server_ephemeral,
+                        )
+                        .context("Ephemeral forward-secrecy mix failed")?;
 
-                        // Initialize Double Ratchet as Alice (initiator)
-                        // In X3DH, the server (Bob) doesn't generate an ephemeral key.
-                        // The _server_ephemeral field is empty - init_alice doesn't use this parameter.
-                        let ratchet = DoubleRatchet::init_alice(shared_secret, [0u8; 32]);
+                        tun_log!("[AndroidTun] X3DH + ephemeral session secret derived successfully");
+
+                        let ratchet = DoubleRatchet::init_alice(session_secret, server_ephemeral);
 
                         tun_log!("[AndroidTun] Double Ratchet initialized as Alice (initiator)");
 
@@ -754,44 +767,29 @@ impl AndroidServerSession {
             batch_bytes += batch[0].len();
             packet_count += 1;
 
-            // Collect additional packets until we hit a size/time limit.
-            let deadline = tokio::time::Instant::now()
-                + std::time::Duration::from_millis(OUTGOING_BATCH_TIMEOUT_MS);
+            // Drain already-queued packets immediately without adding a 5ms latency floor on single-packet sends
             let mut receiver_closed = false;
-            while batch.len() < OUTGOING_BATCH_MAX_FRAMES && batch_bytes < OUTGOING_BATCH_MAX_BYTES
             {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-
-                let packet = tokio::select! {
-                    _ = shutdown_rx.recv() => {
-                        tun_log!("[AndroidTun] Android->Server relay: shutdown received while collecting");
-                        break 'outer;
-                    }
-                    packet = timeout(remaining, async {
-                        let mut r = from_swift_receiver.lock().await;
-                        r.recv().await
-                    }) => packet,
-                };
-
-                match packet {
-                    Ok(Some(data)) => {
-                        // Account for the 6-byte MultiplexedFrame header.
-                        if batch_bytes + 6 + data.len() > OUTGOING_BATCH_MAX_BYTES {
-                            pending_packet = Some(data);
+                let mut r = from_swift_receiver.lock().await;
+                while batch.len() < OUTGOING_BATCH_MAX_FRAMES
+                    && batch_bytes < OUTGOING_BATCH_MAX_BYTES
+                {
+                    match r.try_recv() {
+                        Ok(data) => {
+                            if batch_bytes + 6 + data.len() > OUTGOING_BATCH_MAX_BYTES {
+                                pending_packet = Some(data);
+                                break;
+                            }
+                            batch_bytes += data.len();
+                            batch.push(data);
+                            packet_count += 1;
+                        }
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                            receiver_closed = true;
                             break;
                         }
-                        batch_bytes += data.len();
-                        batch.push(data);
-                        packet_count += 1;
                     }
-                    Ok(None) => {
-                        receiver_closed = true;
-                        break;
-                    }
-                    Err(_) => break,
                 }
             }
 

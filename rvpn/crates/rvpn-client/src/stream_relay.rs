@@ -169,25 +169,17 @@ impl StreamRelay {
 
                 match server_hello {
                     HandshakeMessage::ServerHello {
-                        ephemeral_key: _server_ephemeral,
+                        ephemeral_key: server_ephemeral_key,
                         identity_key: server_identity_key,
                         signed_prekey: server_signed_prekey,
                         prekey_signature: server_prekey_signature,
                     } => {
                         debug!("Received ServerHello with ephemeral key");
 
-                        // Use the SERVER'S ACTUAL wire values for X3DH.
-                        //
-                        // Previously the client discarded every ServerHello key
-                        // (all `_`) and ran X3DH against the pre-loaded on-disk
-                        // bundle. That silently broke every SOCKS5 connection
-                        // whenever the on-disk copy drifted from what the server
-                        // was actually running — e.g. any `rvpn-server prekey-
-                        // bundle` regeneration. Chain keys diverged and the
-                        // first Double Ratchet frame failed AEAD auth with
-                        // `aead::Error`, immediately after a "successful" X3DH.
-                        //
-                        // Mirrors the correct pattern from rvpn-mobile ios_tun.rs.
+                        let server_ephemeral: [u8; 32] = server_ephemeral_key
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("Server ephemeral key has invalid length"))?;
                         let server_identity_key: [u8; 32] = server_identity_key
                             .as_slice()
                             .try_into()
@@ -201,9 +193,6 @@ impl StreamRelay {
                             .try_into()
                             .map_err(|_| anyhow::anyhow!("Prekey signature has invalid length"))?;
 
-                        // Verify the Ed25519 signature on signed_prekey using
-                        // the server's wire identity_key. Without this a MITM
-                        // could feed us any signed_prekey they liked.
                         let verifying_key = VerifyingKey::from_bytes(&server_identity_key)
                             .map_err(|e| anyhow::anyhow!("Invalid server identity key: {}", e))?;
                         let signature = Signature::from_bytes(&prekey_signature_bytes);
@@ -212,21 +201,12 @@ impl StreamRelay {
                             .map_err(|e| anyhow::anyhow!("Invalid prekey signature: {}", e))?;
                         debug!("Server prekey signature verified");
 
-                        // identity_x25519_key can't be derived from the Ed25519
-                        // public alone (would need an Edwards → Montgomery
-                        // birational conversion), so keep the pre-loaded value.
-                        // Safe because TOFU below refuses to proceed if the wire
-                        // identity_key doesn't match the pinned one — and the
-                        // x25519 key is deterministic from the same identity.
                         let received_bundle = X3DHPublicBundle {
                             identity_key: server_identity_key,
-                            identity_x25519_key: server_bundle.identity_x25519_key,
+                            identity_x25519_key: verifying_key.to_montgomery().to_bytes(),
                             signed_prekey: server_signed_prekey,
                             prekey_signature: prekey_signature_bytes,
                             one_time_prekey: None,
-                            // ServerHello doesn't yet carry rotation metadata;
-                            // keep the pre-loaded values for TOFU rotation
-                            // checks in verify_server_identity.
                             identity_key_version: server_bundle.identity_key_version,
                             rotation_signature: server_bundle.rotation_signature,
                         };
@@ -266,12 +246,17 @@ impl StreamRelay {
                             .agree(&received_bundle)
                             .context("X3DH key agreement failed")?;
 
-                        debug!("X3DH shared secret derived successfully");
+                        // Mix server's fresh ephemeral key for two-sided inner forward secrecy
+                        let session_secret = rvpn_core::crypto::x3dh::mix_server_ephemeral(
+                            &shared_secret,
+                            &initiator.ephemeral_key.private_key.to_bytes(),
+                            &server_ephemeral,
+                        )
+                        .context("Ephemeral forward-secrecy mix failed")?;
 
-                        // Initialize Double Ratchet as Alice (initiator)
-                        // In X3DH, the server (Bob) doesn't generate an ephemeral key.
-                        // The server_ephemeral field is empty - init_alice doesn't use this parameter.
-                        let ratchet = DoubleRatchet::init_alice(shared_secret, [0u8; 32]);
+                        debug!("X3DH + ephemeral session secret derived successfully");
+
+                        let ratchet = DoubleRatchet::init_alice(session_secret, server_ephemeral);
 
                         debug!("Double Ratchet initialized as Alice (initiator)");
 
@@ -573,10 +558,9 @@ impl StreamRelay {
         if !close_sent.load(std::sync::atomic::Ordering::Relaxed) {
             let writer = ws_writer.lock().await;
             let _ = writer.send(Message::Close(None)).await;
+            // Give the background writer task a brief chance to flush Close before teardown
+            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
         }
-
-        // Graceful shutdown: give TCP socket time to flush
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
         debug!("Relay completed");
         Ok(())

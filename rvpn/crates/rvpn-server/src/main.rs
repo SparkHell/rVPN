@@ -28,6 +28,10 @@ use tracing::{debug, error, info, warn};
 use rvpn_server::decoy::{parse_request_head, DecoyServer, RequestHead, RewindStream};
 use rvpn_server::handler::{DnsHandler, MultiplexerHandler, TunHandler, VpnHandler};
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = parse_args();
@@ -210,6 +214,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
             _ = &mut shutdown => return Ok(()),
             result = listener.accept() => result.context("Failed to accept connection")?,
         };
+        let _ = stream.set_nodelay(true);
 
         let permit = if tls_acceptor.is_some() {
             let Ok(permit) = handshakes.clone().try_acquire_owned() else { continue };
@@ -1011,6 +1016,12 @@ where
                     }
                 }
                 Some(WsEndpoint::Mux) => {
+                    // Explicit enabled=false so 0-RTT /ws/mux frames arriving before CreateFlow
+                    // are buffered in pending_flows instead of misrouted to TUN mode on Linux.
+                    let mux_tun_config = rvpn_server::config::TunNetworkConfig {
+                        enabled: false,
+                        ..Default::default()
+                    };
                     if let Err(e) = mux_handler
                         .read()
                         .await
@@ -1018,7 +1029,7 @@ where
                             ws,
                             peer_addr,
                             None,
-                            rvpn_server::config::TunNetworkConfig::default(),
+                            mux_tun_config,
                         )
                         .await
                     {

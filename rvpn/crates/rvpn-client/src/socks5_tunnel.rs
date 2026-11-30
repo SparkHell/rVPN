@@ -361,11 +361,15 @@ impl Socks5Tunnel {
 
         match server_hello {
             HandshakeMessage::ServerHello {
-                ephemeral_key: _,
+                ephemeral_key: server_ephemeral_key,
                 identity_key: server_identity_key,
                 signed_prekey: server_signed_prekey,
                 prekey_signature: server_prekey_signature,
             } => {
+                let server_ephemeral: [u8; 32] = server_ephemeral_key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("Server ephemeral key wrong length"))?;
                 let srv_id: [u8; 32] = server_identity_key
                     .as_slice()
                     .try_into()
@@ -387,8 +391,8 @@ impl Socks5Tunnel {
                 vk.verify(&srv_sp, &signature)
                     .map_err(|e| anyhow::anyhow!("Invalid prekey signature: {}", e))?;
 
-                // Use pre-loaded bundle's identity_x25519_key for X3DH
-                let identity_x25519 = server_bundle.identity_x25519_key;
+                // Derive X25519 identity key directly from verified Ed25519 key (RFC 8032)
+                let identity_x25519 = vk.to_montgomery().to_bytes();
 
                 let bundle = X3DHPublicBundle {
                     identity_key: srv_id,
@@ -415,7 +419,13 @@ impl Socks5Tunnel {
                 let (shared, _) = initiator
                     .agree(&bundle)
                     .context("X3DH key agreement failed")?;
-                let ratchet = DoubleRatchet::init_alice(shared, [0u8; 32]);
+                let session_secret = rvpn_core::crypto::x3dh::mix_server_ephemeral(
+                    &shared,
+                    &initiator.ephemeral_key.private_key.to_bytes(),
+                    &server_ephemeral,
+                )
+                .context("Ephemeral forward-secrecy mix failed")?;
+                let ratchet = DoubleRatchet::init_alice(session_secret, server_ephemeral);
                 Ok(ratchet)
             }
             HandshakeMessage::Error { code, message } => {
@@ -916,6 +926,8 @@ pub(crate) async fn relay_flow(
     // 8190, not 8192 — pad_packet reserves 2 bytes for padding-length field
     let mut buf = vec![0u8; 8190];
 
+    const WINDOW_UPDATE_THRESHOLD: u32 = 65536;
+    let mut unacked: u32 = 0;
     loop {
         tokio::select! {
             n = client_read.read(&mut buf) => {
@@ -940,9 +952,12 @@ pub(crate) async fn relay_flow(
                                 "VPN connection stage completed"
                             );
                         }
-                        // Flow control: grant the server credits for the
-                        // bytes just handed to the local application socket.
-                        tunnel.send_window_update(flow_id, d.len() as u32).await;
+                        // Coalesce WindowUpdate frames: flush at 64 KiB threshold or when queue drains
+                        unacked = unacked.saturating_add(d.len() as u32);
+                        if unacked >= WINDOW_UPDATE_THRESHOLD || recv_rx.is_empty() {
+                            let grant = std::mem::take(&mut unacked);
+                            tunnel.send_window_update(flow_id, grant).await;
+                        }
                     }
                     None => break,
                 }

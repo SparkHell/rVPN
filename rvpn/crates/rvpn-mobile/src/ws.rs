@@ -110,7 +110,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + 'static> MinimalWebSocket<S> {
             }
         }
 
-        let resp_str = std::str::from_utf8(&resp_buf[..resp_len])?;
+        let hdr_end = resp_buf[..resp_len]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4)
+            .ok_or_else(|| anyhow::anyhow!("Incomplete WebSocket handshake headers"))?;
+
+        let resp_str = std::str::from_utf8(&resp_buf[..hdr_end])?;
         tracing::debug!("[WS] response: {}", resp_str.replace("\r\n", "\\r\\n"));
         let status_line = resp_str.lines().next().unwrap_or("");
 
@@ -129,13 +135,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + 'static> MinimalWebSocket<S> {
             anyhow::bail!("WebSocket Sec-WebSocket-Accept mismatch");
         }
 
+        // Preserve any trailing WebSocket frame bytes received after \r\n\r\n
+        let mut read_buf = Vec::with_capacity(READ_BUF_SIZE.max(resp_len - hdr_end));
+        if resp_len > hdr_end {
+            read_buf.extend_from_slice(&resp_buf[hdr_end..resp_len]);
+        }
+
         // Split into independent read/write halves for concurrent access
         let (reader, writer) = tokio::io::split(stream);
 
         Ok(Self {
             reader,
             writer,
-            read_buf: Vec::with_capacity(READ_BUF_SIZE),
+            read_buf,
         })
     }
 
@@ -177,89 +189,81 @@ impl<S: AsyncRead + Unpin> MinimalWsReader<S> {
     /// For Ping frames, call `send_pong` on the writer with `&out[..len]`.
     pub async fn next_frame(&mut self, out: &mut [u8]) -> Result<(FrameType, usize)> {
         loop {
-            // Append new bytes from the TLS stream into the read buffer.
-            // `read_buf` (bytes::BufMut) extends the Vec's length as it writes,
-            // which is what we need. The previous code used `AsyncReadExt::read`
-            // on `&mut self.read_buf`, which when the Vec was non-empty handed
-            // the source an empty `[len..len]` slice, so it always returned
-            // n == 0 and was misinterpreted as EOF. That made the tunnel never
-            // establish a connection.
+            // Try to parse a complete frame already sitting in `self.read_buf`
+            // BEFORE awaiting more bytes from TLS, so pipelined frames arriving
+            // in the same TLS record never stall waiting for future traffic.
+            if self.read_buf.len() >= 2 {
+                let opcode = self.read_buf[0] & 0x0F;
+                if self.read_buf[1] & 0x80 != 0 {
+                    anyhow::bail!("Server sent masked frame (protocol violation)");
+                }
+
+                let header_parsed = match self.read_buf[1] & 0x7F {
+                    len @ 0..=125 => Some((len as usize, 2usize)),
+                    126 if self.read_buf.len() >= 4 => {
+                        let len = u16::from_be_bytes([self.read_buf[2], self.read_buf[3]]) as usize;
+                        Some((len, 4))
+                    }
+                    127 if self.read_buf.len() >= 10 => {
+                        let len = u64::from_be_bytes([
+                            self.read_buf[2], self.read_buf[3], self.read_buf[4], self.read_buf[5],
+                            self.read_buf[6], self.read_buf[7], self.read_buf[8], self.read_buf[9],
+                        ]);
+                        let len = usize::try_from(len)
+                            .map_err(|_| anyhow::anyhow!("Frame payload length overflows usize"))?;
+                        Some((len, 10))
+                    }
+                    _ => None,
+                };
+
+                if let Some((payload_len, hdr_len)) = header_parsed {
+                    // Validate payload size BEFORE reserving memory to prevent OOM on malformed frames
+                    if payload_len > out.len() {
+                        anyhow::bail!(
+                            "Frame payload ({} bytes) exceeds output buffer ({} bytes)",
+                            payload_len,
+                            out.len()
+                        );
+                    }
+
+                    let frame_end = hdr_len + payload_len;
+                    if self.read_buf.len() >= frame_end {
+                        match opcode {
+                            0x02 => {
+                                out[..payload_len]
+                                    .copy_from_slice(&self.read_buf[hdr_len..hdr_len + payload_len]);
+                                self.read_buf.drain(..frame_end);
+                                return Ok((FrameType::Binary, payload_len));
+                            }
+                            0x09 => {
+                                out[..payload_len]
+                                    .copy_from_slice(&self.read_buf[hdr_len..hdr_len + payload_len]);
+                                self.read_buf.drain(..frame_end);
+                                return Ok((FrameType::Ping, payload_len));
+                            }
+                            0x08 => {
+                                self.read_buf.drain(..frame_end);
+                                return Ok((FrameType::Close, 0));
+                            }
+                            0x0A => {
+                                self.read_buf.drain(..frame_end);
+                                return Ok((FrameType::Pong, 0));
+                            }
+                            other => {
+                                anyhow::bail!("Unsupported WebSocket opcode: 0x{:02X}", other);
+                            }
+                        }
+                    } else {
+                        self.read_buf.reserve(frame_end - self.read_buf.len());
+                    }
+                }
+            }
+
+            // Need more bytes from the TLS stream.
             let before = self.read_buf.len();
             self.reader.read_buf(&mut self.read_buf).await?;
             if self.read_buf.len() == before {
-                // No new bytes: true EOF.
                 anyhow::bail!("Connection closed (EOF)");
-            }
-
-            if self.read_buf.len() < 2 {
-                continue;
-            }
-
-            let opcode = self.read_buf[0] & 0x0F;
-            if self.read_buf[1] & 0x80 != 0 {
-                anyhow::bail!("Server sent masked frame (protocol violation)");
-            }
-
-            let (payload_len, hdr_len) = match self.read_buf[1] & 0x7F {
-                len @ 0..=125 => (len as usize, 2),
-                126 => {
-                    if self.read_buf.len() < 4 {
-                        continue;
-                    }
-                    let len = u16::from_be_bytes([self.read_buf[2], self.read_buf[3]]) as usize;
-                    (len, 4)
-                }
-                127 => {
-                    if self.read_buf.len() < 10 {
-                        continue;
-                    }
-                    let len = u64::from_be_bytes([
-                        self.read_buf[2], self.read_buf[3], self.read_buf[4], self.read_buf[5],
-                        self.read_buf[6], self.read_buf[7], self.read_buf[8], self.read_buf[9],
-                    ]) as usize;
-                    (len, 10)
-                }
-                _ => unreachable!("masked by 0x7F"),
-            };
-
-            let frame_end = hdr_len + payload_len;
-            if self.read_buf.len() < frame_end {
-                self.read_buf.reserve(frame_end - self.read_buf.len());
-                continue;
-            }
-
-            if payload_len > out.len() {
-                anyhow::bail!(
-                    "Frame payload ({} bytes) exceeds output buffer ({} bytes)",
-                    payload_len,
-                    out.len()
-                );
-            }
-
-            match opcode {
-                0x02 => {
-                    out[..payload_len]
-                        .copy_from_slice(&self.read_buf[hdr_len..hdr_len + payload_len]);
-                    self.read_buf.drain(..frame_end);
-                    return Ok((FrameType::Binary, payload_len));
-                }
-                0x09 => {
-                    out[..payload_len]
-                        .copy_from_slice(&self.read_buf[hdr_len..hdr_len + payload_len]);
-                    self.read_buf.drain(..frame_end);
-                    return Ok((FrameType::Ping, payload_len));
-                }
-                0x08 => {
-                    self.read_buf.drain(..frame_end);
-                    return Ok((FrameType::Close, 0));
-                }
-                0x0A => {
-                    self.read_buf.drain(..frame_end);
-                    return Ok((FrameType::Pong, 0));
-                }
-                other => {
-                    anyhow::bail!("Unsupported WebSocket opcode: 0x{:02X}", other);
-                }
             }
         }
     }

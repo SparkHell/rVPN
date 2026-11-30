@@ -256,12 +256,11 @@ pub async fn connect_rustls_with_store(
     resumption: Option<&ResumptionStore>,
 ) -> Result<RustlsTlsStream> {
     let sni = sni_hostname.unwrap_or(host);
-    let addr = format!("{}:{}", host, port);
 
     // TCP connect + keepalive (parity with tls_boring::connect_chrome_like).
-    let tcp = TcpStream::connect(&addr)
+    let tcp = TcpStream::connect((host, port))
         .await
-        .with_context(|| format!("Failed to connect to {}", addr))?;
+        .with_context(|| format!("Failed to connect to {}:{}", host, port))?;
     let tcp = enable_tcp_keepalive(tcp).context("Failed to enable TCP keepalive")?;
 
     let config = match resumption {

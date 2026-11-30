@@ -624,10 +624,6 @@ async fn run_socks5(
 
     let socks_addr: SocketAddr = config.socks5.listen_address.parse()?;
 
-    // Initialize stats manager for historical tracking
-    let stats_manager = crate::stats::init_global_stats_manager_with_dir(config.data_dir.clone()).await;
-    let _stats_handle = stats_manager.start_collection();
-
     // Create SOCKS5 proxy (each connection manages its own WebSocket)
     let proxy = Socks5Proxy::new(socks_addr, &config).await?;
     // Bind every listener before reporting readiness, so a failed reload can
@@ -1154,9 +1150,7 @@ fn pubkey(key_path: PathBuf, output: PathBuf) -> Result<()> {
 }
 
 /// Show connection status
-async fn show_status(entries: usize) -> Result<()> {
-    use crate::stats::StatsHistory;
-
+async fn show_status(_entries: usize) -> Result<()> {
     // Get data directory
     let data_dir = dirs::data_dir()
         .map(|d| d.join("rvpn"))
@@ -1212,70 +1206,13 @@ async fn show_status(entries: usize) -> Result<()> {
         println!("║  Status: \x1b[31mStopped\x1b[0m                                             ║");
     }
 
-    // Load and display historical stats
-    match StatsHistory::load_from(&data_dir).await {
-        Ok(history) => {
+    let traffic_file = data_dir.join("proxy-traffic.bytes");
+    if let Ok(text) = std::fs::read_to_string(&traffic_file) {
+        if let Ok(total_bytes) = text.trim().parse::<u64>() {
             println!("╠══════════════════════════════════════════════════════════════╣");
             println!(
-                "║  Historical Stats ({:.0} entries)                               ║",
-                history.len()
-            );
-            println!("╠══════════════════════════════════════════════════════════════╣");
-
-            if let Some(latest) = history.latest() {
-                let snapshot = &latest.snapshot;
-                println!(
-                    "║  Last Update: {}                                   ║",
-                    latest.formatted_time()
-                );
-                println!(
-                    "║  Connection Uptime: {}                              ║",
-                    format_uptime(snapshot.connection_uptime_secs)
-                );
-                println!(
-                    "║  Messages Sent: {}                                 ║",
-                    format_number(snapshot.messages_sent_total)
-                );
-                println!(
-                    "║  Messages Received: {}                             ║",
-                    format_number(snapshot.messages_received_total)
-                );
-                println!(
-                    "║  Data Sent: {}                                      ║",
-                    format_bytes(snapshot.bytes_sent_total)
-                );
-                println!(
-                    "║  Data Received: {}                                  ║",
-                    format_bytes(snapshot.bytes_received_total)
-                );
-            } else {
-                println!("║  No historical data available                              ║");
-            }
-
-            // Show recent entries if requested
-            if entries > 0 && history.len() > 1 {
-                println!("╠══════════════════════════════════════════════════════════════╣");
-                println!(
-                    "║  Recent Entries (last {})                                ║",
-                    entries
-                );
-                println!("╠══════════════════════════════════════════════════════════════╣");
-
-                let history_vec: Vec<_> = history.entries().iter().rev().take(entries).collect();
-                for entry in history_vec {
-                    println!(
-                        "║  {} - {:.1} msg/s                           ║",
-                        entry.formatted_time(),
-                        entry.snapshot.messages_received_per_sec
-                    );
-                }
-            }
-        }
-        Err(e) => {
-            println!("╠══════════════════════════════════════════════════════════════╣");
-            println!(
-                "║  Error loading stats: {}                                  ║",
-                e
+                "║  Persisted Proxy Traffic: {:<34} ║",
+                format_bytes(total_bytes)
             );
         }
     }
@@ -1283,26 +1220,6 @@ async fn show_status(entries: usize) -> Result<()> {
     println!("╚══════════════════════════════════════════════════════════════╝");
 
     Ok(())
-}
-
-/// Format uptime
-fn format_uptime(secs: u64) -> String {
-    let hours = secs / 3600;
-    let minutes = (secs % 3600) / 60;
-    let seconds = secs % 60;
-    format!("{:02}:{:02}:{:02}", hours, minutes, seconds)
-}
-
-/// Format number with commas
-fn format_number(n: u64) -> String {
-    n.to_string()
-        .as_bytes()
-        .rchunks(3)
-        .rev()
-        .map(std::str::from_utf8)
-        .collect::<Result<Vec<&str>, _>>()
-        .unwrap_or_default()
-        .join(",")
 }
 
 /// Format bytes

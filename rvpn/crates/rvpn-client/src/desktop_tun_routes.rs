@@ -292,7 +292,6 @@ struct State {
     owned_v6: HashSet<Net6>,
     pins: HashSet<IpAddr>,
     leases: HashMap<IpAddr, HashMap<String, (RoutingDecision, Instant)>>,
-    blocked: HashSet<IpAddr>,
     failed: bool,
 }
 
@@ -308,6 +307,8 @@ pub struct Routes {
     base_v6: HashSet<Net6>,
     active: bool,
     state: Mutex<State>,
+    has_blocked: std::sync::atomic::AtomicBool,
+    blocked: std::sync::RwLock<HashSet<IpAddr>>,
 }
 
 impl Routes {
@@ -349,6 +350,8 @@ impl Routes {
             base_v6,
             active: false,
             state: Mutex::default(),
+            has_blocked: std::sync::atomic::AtomicBool::new(false),
+            blocked: std::sync::RwLock::default(),
         })
     }
 
@@ -501,10 +504,15 @@ impl Routes {
         if leases.is_empty() {
             state.leases.remove(&ip);
         }
-        if decision == Some(RoutingDecision::Block) {
-            state.blocked.insert(ip);
-        } else {
-            state.blocked.remove(&ip);
+        {
+            let mut blocked = self.blocked.write().unwrap_or_else(|e| e.into_inner());
+            if decision == Some(RoutingDecision::Block) {
+                blocked.insert(ip);
+            } else {
+                blocked.remove(&ip);
+            }
+            self.has_blocked
+                .store(!blocked.is_empty(), std::sync::atomic::Ordering::Release);
         }
         let capture = decision.map_or_else(
             || match ip {
@@ -517,7 +525,13 @@ impl Routes {
     }
 
     pub(crate) fn blocked(&self, ip: IpAddr) -> bool {
-        self.state.lock().unwrap().blocked.contains(&ip)
+        if !self.has_blocked.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        self.blocked
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&ip)
     }
 
     pub async fn expire(&self) -> Result<()> {

@@ -151,7 +151,7 @@ We thank the following security researchers who have responsibly disclosed vulne
 ## Contact
 
 - **Security issues**: security@rvpn.org
-- **General questions**: https://github.com/PDG-Global/rVPN-core/discussions
+- **General questions**: https://github.com/SparkHell/rVPN/discussions
 - **Website**: https://rvpn.org
 
 ---

@@ -84,7 +84,7 @@ Areas where contributions are especially welcome:
 
 ```bash
 # Clone the repository
-git clone https://github.com/PDG-Global/rVPN-core.git
+git clone https://github.com/SparkHell/rVPN.git
 cd rVPN-core/rvpn
 
 # Build the client
@@ -240,8 +240,8 @@ Please include this header in new files:
 
 ## Questions?
 
-- **General questions**: Open a [GitHub Discussion](https://github.com/PDG-Global/rVPN-core/discussions)
-- **Bug reports**: Open an [Issue](https://github.com/PDG-Global/rVPN-core/issues)
+- **General questions**: Open a [GitHub Discussion](https://github.com/SparkHell/rVPN/discussions)
+- **Bug reports**: Open an [Issue](https://github.com/SparkHell/rVPN/issues)
 - **Security issues**: Email security@rvpn.org
 - **Commercial licensing**: Email license@pdg-global.com
 

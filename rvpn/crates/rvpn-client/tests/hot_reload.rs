@@ -482,13 +482,56 @@ async fn saves_apply_rebind_roll_back_and_move_panel_without_changing_pid() {
     );
     // Switching loopback to wildcard on the same port must release/rebind the
     // accept socket while preserving the existing WebSocket and proxy flow.
+    // Non-loopback listeners also require initial password setup before /ws access.
     let mut config = current["config"].clone();
     config["dashboard"]["listen_address"] = json!(format!("0.0.0.0:{}", next_panel.port()));
     assert_eq!(
         save(&mut next_socket, &mut current, config).await["ok"],
         true
     );
-    let (mut next_socket, mut current) = connect(next_panel).await;
+    // Setup initial panel password on the wildcard listener and extract session cookie
+    let cookie = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(mut s) = TcpStream::connect(next_panel).await {
+                let body = r#"{"password":"test-password-123"}"#;
+                let req = format!(
+                    "POST /api/auth/setup HTTP/1.1\r\nHost: {next_panel}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                if s.write_all(req.as_bytes()).await.is_ok() {
+                    let mut resp = Vec::new();
+                    if s.read_to_end(&mut resp).await.is_ok() {
+                        let text = String::from_utf8_lossy(&resp);
+                        if text.starts_with("HTTP/1.1 200 OK") {
+                            if let Some(line) = text
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+                            {
+                                let value = line.split_once(':').unwrap().1.trim();
+                                return value.split(';').next().unwrap().to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut request = format!("ws://{next_panel}/ws").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", format!("http://{next_panel}").parse().unwrap());
+    request
+        .headers_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    let (mut next_socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let initial: Value =
+        serde_json::from_str(next_socket.next().await.unwrap().unwrap().to_text().unwrap())
+            .unwrap();
+    assert_eq!(initial["type"], "session");
+    let mut current = initial["data"].clone();
     assert!(
         tokio::time::timeout(Duration::from_millis(100), flow.read_u8())
             .await

@@ -2832,6 +2832,7 @@ dependencies = [
  "ip_network",
  "ip_network_table",
  "lru",
+ "mimalloc",
  "rand 0.8.8",
  "rustls",
  "rustls-acme",

@@ -44,7 +44,9 @@ cpp_dir="$(dirname -- "$cpp_archive")"
 printf '\nBuilding embedded WebUI\n'
 (
     cd webui
-    npm ci --no-audit --no-fund
+    if [[ ! -f node_modules/.package-lock.json || package-lock.json -nt node_modules/.package-lock.json ]]; then
+        npm ci --no-audit --no-fund
+    fi
     npm run build
 )
 [[ -s crates/rvpn-client/ui-dist/index.html ]] || die 'WebUI build did not produce index.html'

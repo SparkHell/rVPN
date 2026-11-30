@@ -35,6 +35,7 @@ pub struct ControlPanel {
     runtime_error: std::sync::Mutex<Option<String>>,
     applier: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<ApplyRequest>>>,
     connections: Arc<tokio::sync::Semaphore>,
+    auth_sessions: std::sync::RwLock<std::collections::HashSet<String>>,
 }
 
 pub struct ApplyRequest {
@@ -54,12 +55,12 @@ fn revision(bytes: &[u8]) -> String {
 }
 
 fn preserve_config_metadata(file: &std::fs::File, metadata: &std::fs::Metadata) -> Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         use std::{os::fd::AsRawFd, os::unix::fs::MetadataExt};
 
-        // An elevated foreground run must leave the user's config editable
-        // after disabling system DNS and returning to an ordinary launch.
+        // An elevated foreground run (macOS/Linux sudo) must leave the user's config editable
+        // after disabling system DNS/TUN and returning to an ordinary launch.
         if unsafe { libc::geteuid() } == 0 {
             let result = unsafe { libc::fchown(file.as_raw_fd(), metadata.uid(), metadata.gid()) };
             if result != 0 {
@@ -589,6 +590,7 @@ impl ControlPanel {
     }
 
     fn peer_allowed(&self, peer: SocketAddr) -> bool {
+        let ip = peer.ip().to_canonical();
         let active = self.active.read().unwrap_or_else(|e| e.into_inner());
         active.0.dashboard.enabled
             && active
@@ -597,7 +599,7 @@ impl ControlPanel {
                 .allow_cidrs
                 .iter()
                 .filter_map(|cidr| cidr.parse::<IpNetwork>().ok())
-                .any(|net| net.contains(peer.ip()))
+                .any(|net| net.contains(ip))
     }
     pub fn set_runtime_error(&self, error: String) {
         *self.runtime_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
@@ -620,7 +622,136 @@ impl ControlPanel {
             runtime_error: std::sync::Mutex::new(None),
             applier: std::sync::Mutex::new(None),
             connections: Arc::new(tokio::sync::Semaphore::new(32)),
+            auth_sessions: std::sync::RwLock::new(std::collections::HashSet::new()),
         })
+    }
+
+    fn auth_required(&self, local: SocketAddr) -> bool {
+        if !local.ip().is_loopback() {
+            return true;
+        }
+        let listen = self
+            .active
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .dashboard
+            .listen_address
+            .clone();
+        if let Ok(addr) = listen.parse::<SocketAddr>() {
+            return !addr.ip().is_loopback();
+        }
+        false
+    }
+
+    fn auth_file_path(&self) -> PathBuf {
+        self.path.with_file_name("panel-auth.json")
+    }
+
+    fn read_auth_record(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        let data = std::fs::read(self.auth_file_path()).ok()?;
+        let value: Value = serde_json::from_slice(&data).ok()?;
+        let salt = hex::decode(value.get("salt")?.as_str()?).ok()?;
+        let hash = hex::decode(value.get("hash")?.as_str()?).ok()?;
+        if salt.len() == 16 && hash.len() == 32 {
+            Some((salt, hash))
+        } else {
+            None
+        }
+    }
+
+    fn has_password(&self) -> bool {
+        self.read_auth_record().is_some()
+    }
+
+    fn derive_password_hash(salt: &[u8], password: &str) -> [u8; 32] {
+        let mut digest = [0u8; 32];
+        rvpn_core::crypto::hkdf_derive_into(
+            salt,
+            password.as_bytes(),
+            b"rvpn-panel-auth-v1",
+            &mut digest,
+        );
+        for round in 1u32..5_000 {
+            let mut next = [0u8; 32];
+            rvpn_core::crypto::hkdf_derive_into(
+                salt,
+                &digest,
+                &round.to_le_bytes(),
+                &mut next,
+            );
+            digest = next;
+        }
+        digest
+    }
+
+    fn issue_session_token(&self) -> String {
+        use rand::RngCore as _;
+        let mut buf = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut buf);
+        let token = hex::encode(buf);
+        let mut sessions = self.auth_sessions.write().unwrap_or_else(|e| e.into_inner());
+        if sessions.len() >= 128 {
+            sessions.clear();
+        }
+        sessions.insert(token.clone());
+        token
+    }
+
+    fn setup_password(&self, password: &str) -> Result<String> {
+        use rand::RngCore as _;
+        anyhow::ensure!(password.len() >= 6, "密码长度至少需要 6 位");
+        anyhow::ensure!(!self.has_password(), "控制面板密码已设置，请直接登录");
+        let mut salt = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut salt);
+        let hash = Self::derive_password_hash(&salt, password);
+        let payload = serde_json::to_vec_pretty(&json!({
+            "salt": hex::encode(salt),
+            "hash": hex::encode(hash),
+        }))?;
+        let auth_path = self.auth_file_path();
+        let parent = auth_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        use std::io::Write as _;
+        temp.write_all(&payload)?;
+        temp.as_file().sync_all()?;
+        temp.persist(&auth_path)
+            .map_err(|e| e.error)
+            .context("无法保存控制面板密码文件")?;
+        Ok(self.issue_session_token())
+    }
+
+    fn verify_login(&self, password: &str) -> Result<Option<String>> {
+        let Some((salt, expected_hash)) = self.read_auth_record() else {
+            anyhow::bail!("尚未设置控制面板密码");
+        };
+        let actual_hash = Self::derive_password_hash(&salt, password);
+        if rvpn_core::crypto::constant_time_eq(&actual_hash, &expected_hash) {
+            Ok(Some(self.issue_session_token()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn session_valid(&self, cookie_header: Option<&str>) -> bool {
+        let Some(cookies) = cookie_header else {
+            return false;
+        };
+        for pair in cookies.split(';') {
+            if let Some((name, val)) = pair.trim().split_once('=') {
+                if name.trim() == "rvpn_panel_session" {
+                    let sessions = self.auth_sessions.read().unwrap_or_else(|e| e.into_inner());
+                    return sessions.contains(val.trim());
+                }
+            }
+        }
+        false
     }
 
     fn parse_document(&self, bytes: &[u8]) -> Result<Value> {
@@ -868,6 +999,17 @@ async fn response(
     body: &[u8],
     head: bool,
 ) -> Result<()> {
+    response_with_cookie(socket, status, mime, body, head, None).await
+}
+
+async fn response_with_cookie(
+    socket: &mut TcpStream,
+    status: &str,
+    mime: &str,
+    body: &[u8],
+    head: bool,
+    cookie: Option<&str>,
+) -> Result<()> {
     // The production bundle is a single local file; no CDN or external calls.
     // Safari does not consistently map connect-src 'self' to the ws scheme.
     let local = socket.local_addr()?;
@@ -876,12 +1018,42 @@ async fn response(
     } else {
         format!("ws://{local}")
     };
-    let header = format!("HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src data:; img-src data:; connect-src 'self' {websocket_sources}; frame-ancestors 'none'; base-uri 'none'\r\n\r\n", body.len());
+    let cookie_line = cookie
+        .map(|c| format!("Set-Cookie: {c}\r\n"))
+        .unwrap_or_default();
+    let header = format!("HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n{cookie_line}Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src data:; img-src data:; connect-src 'self' {websocket_sources}; frame-ancestors 'none'; base-uri 'none'\r\n\r\n", body.len());
     socket.write_all(header.as_bytes()).await?;
     if !head {
         socket.write_all(body).await?;
     }
     Ok(())
+}
+
+async fn read_request_body(
+    socket: &mut TcpStream,
+    initial: &[u8],
+    content_length: usize,
+) -> Result<Vec<u8>> {
+    anyhow::ensure!(content_length <= 4096, "Request body too large");
+    let mut body = initial.to_vec();
+    if body.len() > content_length {
+        body.truncate(content_length);
+    }
+    while body.len() < content_length {
+        let mut chunk = [0u8; 512];
+        let remaining = content_length - body.len();
+        let to_read = remaining.min(chunk.len());
+        let n = tokio::time::timeout(
+            Duration::from_secs(5),
+            socket.read(&mut chunk[..to_read]),
+        )
+        .await??;
+        if n == 0 {
+            anyhow::bail!("Incomplete HTTP body");
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Ok(body)
 }
 
 async fn connection(
@@ -943,7 +1115,8 @@ async fn connection(
         );
     }
     let host = headers.get("host").copied().unwrap_or("");
-    if !valid_host(host, socket.local_addr()?) {
+    let local_addr = socket.local_addr()?;
+    if !valid_host(host, local_addr) {
         return response(
             &mut socket,
             "403 Forbidden",
@@ -953,7 +1126,96 @@ async fn connection(
         )
         .await;
     }
+    let auth_required = panel.auth_required(local_addr);
+    let authenticated = !auth_required || panel.session_valid(headers.get("cookie").copied());
+
+    if path == "/api/auth/status" && method == "GET" {
+        let body = json!({
+            "required": auth_required,
+            "configured": panel.has_password(),
+            "authenticated": authenticated,
+        })
+        .to_string();
+        return response(
+            &mut socket,
+            "200 OK",
+            "application/json",
+            body.as_bytes(),
+            false,
+        )
+        .await;
+    }
+
+    if (path == "/api/auth/setup" || path == "/api/auth/login") && method == "POST" {
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let body = read_request_body(&mut socket, &bytes[end..], content_len).await?;
+        let parsed: Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => {
+                let err = json!({"ok": false, "error": "请求格式无效"}).to_string();
+                return response(&mut socket, "400 Bad Request", "application/json", err.as_bytes(), false).await;
+            }
+        };
+        let password = parsed.get("password").and_then(Value::as_str).unwrap_or("");
+        if path == "/api/auth/setup" {
+            match panel.setup_password(password) {
+                Ok(token) => {
+                    let cookie = format!("rvpn_panel_session={token}; Path=/; HttpOnly; SameSite=Strict");
+                    return response_with_cookie(
+                        &mut socket,
+                        "200 OK",
+                        "application/json",
+                        br#"{"ok":true}"#,
+                        false,
+                        Some(&cookie),
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    let err = json!({"ok": false, "error": format!("{error:#}")}).to_string();
+                    return response(&mut socket, "400 Bad Request", "application/json", err.as_bytes(), false).await;
+                }
+            }
+        } else {
+            match panel.verify_login(password) {
+                Ok(Some(token)) => {
+                    let cookie = format!("rvpn_panel_session={token}; Path=/; HttpOnly; SameSite=Strict");
+                    return response_with_cookie(
+                        &mut socket,
+                        "200 OK",
+                        "application/json",
+                        br#"{"ok":true}"#,
+                        false,
+                        Some(&cookie),
+                    )
+                    .await;
+                }
+                Ok(None) => {
+                    let err = json!({"ok": false, "error": "密码错误"}).to_string();
+                    return response(&mut socket, "401 Unauthorized", "application/json", err.as_bytes(), false).await;
+                }
+                Err(error) => {
+                    let err = json!({"ok": false, "error": format!("{error:#}")}).to_string();
+                    return response(&mut socket, "400 Bad Request", "application/json", err.as_bytes(), false).await;
+                }
+            }
+        }
+    }
+
     if path == "/ws" && method == "GET" {
+        if !authenticated {
+            return response(
+                &mut socket,
+                "401 Unauthorized",
+                "text/plain",
+                b"authentication required",
+                false,
+            )
+            .await;
+        }
         let expected_origin = format!("http://{host}");
         if headers.get("origin").copied() != Some(expected_origin.as_str()) {
             return response(
@@ -1052,6 +1314,16 @@ async fn connection(
             .await
         }
         ("GET" | "HEAD", "/api/stats.json") => {
+            if !authenticated {
+                return response(
+                    &mut socket,
+                    "401 Unauthorized",
+                    "text/plain",
+                    b"authentication required",
+                    head,
+                )
+                .await;
+            }
             response(
                 &mut socket,
                 "200 OK",

@@ -1,15 +1,12 @@
-@import 'tailwindcss';
-@theme {
+:root {
   --color-canvas: #141415;
   --color-surface: #2e3035;
   --color-primary: #00b24b;
   --color-secondary: #0075ff;
   --color-ink: #f0f2f5;
   --color-muted: #9aa1b1;
-  --font-sans: 'Inter', sans-serif;
-}
-:root {
-  font-family: Inter, 'Microsoft YaHei', sans-serif;
+  --font-sans: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
   color: #f0f2f5;
   background: #141415;
   font-synthesis: none;
@@ -17,6 +14,60 @@
   font-size: 13px;
   line-height: 1.45;
   color-scheme: dark;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.animate-spin {
+  animation: spin 1s linear infinite;
+}
+.auth-gate {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: #141415;
+}
+.auth-card {
+  width: 100%;
+  max-width: 400px;
+  background: #1d1f24;
+  border: 1px solid #2d2f33;
+  border-radius: 16px;
+  padding: 28px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.auth-card h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 800;
+}
+.auth-hint {
+  margin: 0;
+  color: #9aa1b1;
+  font-size: 12.5px;
+}
+.auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.auth-field input {
+  background: #2e3035;
+  border: 1px solid #3a3d45;
+  border-radius: 8px;
+  padding: 9px 12px;
+  color: #f0f2f5;
+  font-size: 13.5px;
+  outline: none;
+}
+.auth-field input:focus {
+  border-color: #0075ff;
 }
 * {
   box-sizing: border-box;

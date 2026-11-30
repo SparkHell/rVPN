@@ -738,47 +738,41 @@ pub fn is_ad_domain(domain: &str) -> bool {
     get_ad_domains().contains(domain)
 }
 
-/// Check if a domain matches any pattern in the China list (including parent domains)
-pub fn matches_china_domain(domain: &str) -> bool {
-    let china_domains = get_china_domains();
-    
-    // Direct match
-    if china_domains.contains(domain) {
+/// Zero-allocation case-insensitive exact + parent-domain matcher.
+fn matches_in_set(domain: &str, set: &HashSet<&'static str>) -> bool {
+    let trimmed = domain.trim_end_matches('.');
+    let mut stack_buf = [0u8; 253];
+    let owned_lower;
+    let normalized: &str = if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        trimmed
+    } else if trimmed.len() <= stack_buf.len() {
+        for (dst, &src) in stack_buf.iter_mut().zip(trimmed.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&stack_buf[..trimmed.len()]).unwrap_or(trimmed)
+    } else {
+        owned_lower = trimmed.to_ascii_lowercase();
+        &owned_lower
+    };
+
+    if set.contains(normalized) {
         return true;
     }
-    
-    // Check parent domains
-    let parts: Vec<&str> = domain.split('.').collect();
-    for i in 1..parts.len() {
-        let parent = parts[i..].join(".");
-        if china_domains.contains(parent.as_str()) {
-            return true;
-        }
-    }
-    
-    false
+
+    normalized
+        .match_indices('.')
+        .any(|(i, _)| set.contains(&normalized[i + 1..]))
+}
+
+/// Check if a domain matches any pattern in the China list (including parent domains)
+pub fn matches_china_domain(domain: &str) -> bool {
+    matches_in_set(domain, get_china_domains())
 }
 
 /// Check if a domain matches any pattern in the ad list (including parent domains)
 #[allow(dead_code)]
 pub fn matches_ad_domain(domain: &str) -> bool {
-    let ad_domains = get_ad_domains();
-    
-    // Direct match
-    if ad_domains.contains(domain) {
-        return true;
-    }
-    
-    // Check parent domains
-    let parts: Vec<&str> = domain.split('.').collect();
-    for i in 1..parts.len() {
-        let parent = parts[i..].join(".");
-        if ad_domains.contains(parent.as_str()) {
-            return true;
-        }
-    }
-    
-    false
+    matches_in_set(domain, get_ad_domains())
 }
 
 /// Get force tunnel domains as a HashSet for fast lookup
@@ -792,23 +786,7 @@ pub fn get_force_tunnel_domains() -> &'static HashSet<&'static str> {
 /// Check if a domain should always go through VPN (force tunnel)
 /// This overrides any IP-based bypass decisions
 pub fn matches_force_tunnel_domain(domain: &str) -> bool {
-    let force_domains = get_force_tunnel_domains();
-    
-    // Direct match
-    if force_domains.contains(domain) {
-        return true;
-    }
-    
-    // Check parent domains
-    let parts: Vec<&str> = domain.split('.').collect();
-    for i in 1..parts.len() {
-        let parent = parts[i..].join(".");
-        if force_domains.contains(parent.as_str()) {
-            return true;
-        }
-    }
-    
-    false
+    matches_in_set(domain, get_force_tunnel_domains())
 }
 
 #[cfg(test)]

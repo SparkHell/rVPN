@@ -1000,7 +1000,13 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunWritePacke
     _class: jclass,
     data: jni_sys::jbyteArray,
 ) -> jni_sys::jint {
-    let env = jni::JNIEnv::from_raw(env_ptr).unwrap();
+    if env_ptr.is_null() || data.is_null() {
+        return ERROR_INVALID_CONFIG;
+    }
+    let env = match jni::JNIEnv::from_raw(env_ptr) {
+        Ok(e) => e,
+        Err(_) => return ERROR_INVALID_CONFIG,
+    };
     let java_array = jni::objects::JByteArray::from_raw(data);
     let len = env.get_array_length(&java_array).unwrap_or(0) as usize;
 
@@ -1008,9 +1014,13 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunWritePacke
         return ERROR_INVALID_CONFIG;
     }
 
-    let mut packet = vec![0i8; len];
-    let _ = env.get_byte_array_region(&java_array, 0, &mut packet);
-    let packet: Vec<u8> = packet.iter().map(|b| *b as u8).collect();
+    // Single allocation: copy JNI jbyte array directly into Vec<u8> backing storage
+    let mut packet = vec![0u8; len];
+    let packet_i8 = std::slice::from_raw_parts_mut(packet.as_mut_ptr() as *mut i8, len);
+    if env.get_byte_array_region(&java_array, 0, packet_i8).is_err() {
+        let _ = env.exception_clear();
+        return ERROR_INVALID_CONFIG;
+    }
 
     let client = match TUN_CLIENT.lock().clone() {
         Some(c) => c.clone(),

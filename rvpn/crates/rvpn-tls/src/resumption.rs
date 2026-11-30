@@ -322,12 +322,15 @@ struct BoringSide {
 }
 
 #[cfg(all(feature = "boring", not(target_os = "android")))]
+const BORING_MAX_TICKETS_PER_SERVER: usize = 8;
+
+#[cfg(all(feature = "boring", not(target_os = "android")))]
 #[derive(Default)]
 struct BoringState {
     /// FIFO of server names for eviction, oldest first.
     order: VecDeque<String>,
-    /// Latest TLS 1.3 ticket per server name (keyed by SNI hostname).
-    sessions: HashMap<String, boring::ssl::SslSession>,
+    /// Up to `MAX_TICKETS_PER_SERVER` TLS 1.3 tickets per server name (keyed by SNI hostname).
+    sessions: HashMap<String, VecDeque<boring::ssl::SslSession>>,
 }
 
 #[cfg(all(feature = "boring", not(target_os = "android")))]
@@ -352,14 +355,18 @@ impl ResumptionStore {
         &self.inner.boring.connector
     }
 
-    /// Record the newest ticket for `server_name` (called from the
+    /// Record a new ticket for `server_name` (called from the
     /// new-session callback; may fire multiple times per connection).
     fn boring_record_session(&self, server_name: &str, session: boring::ssl::SslSession) {
         let mut state = self.inner.boring.state.lock().unwrap();
         if !state.sessions.contains_key(server_name) {
             state.order.push_back(server_name.to_owned());
         }
-        state.sessions.insert(server_name.to_owned(), session);
+        let queue = state.sessions.entry(server_name.to_owned()).or_default();
+        if queue.len() >= BORING_MAX_TICKETS_PER_SERVER {
+            queue.pop_front();
+        }
+        queue.push_back(session);
         while state.sessions.len() > self.inner.capacity {
             if let Some(old) = state.order.pop_front() {
                 state.sessions.remove(&old);
@@ -367,15 +374,19 @@ impl ResumptionStore {
         }
     }
 
-    /// Take the cached ticket for `server_name`, if any.
+    /// Take a cached ticket for `server_name`, if any.
     ///
     /// The ticket is removed (single-use, like rustls's `take_tls13_ticket`):
     /// a successfully resumed connection receives fresh tickets from the
     /// server, which the new-session callback records back into the store.
     pub(crate) fn boring_take_session(&self, server_name: &str) -> Option<boring::ssl::SslSession> {
         let mut state = self.inner.boring.state.lock().unwrap();
-        let session = state.sessions.remove(server_name);
-        if session.is_some() {
+        let (session, empty) = match state.sessions.get_mut(server_name) {
+            Some(queue) => (queue.pop_back(), queue.is_empty()),
+            None => return None,
+        };
+        if empty {
+            state.sessions.remove(server_name);
             state.order.retain(|n| n != server_name);
         }
         session

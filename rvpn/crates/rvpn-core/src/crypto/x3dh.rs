@@ -10,7 +10,7 @@ use rand::SeedableRng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
-use super::{hkdf_derive, EphemeralKey, IdentityKey, SharedSecret};
+use super::{EphemeralKey, IdentityKey, SharedSecret};
 
 /// Serialize a fixed-size byte array as base64
 fn serialize_base64<S: Serializer, const N: usize>(
@@ -59,25 +59,13 @@ fn deserialize_base64_opt<'de, D: Deserializer<'de>, const N: usize>(
     }
 }
 
-/// Derive an X25519 private key from an Ed25519 signing key.
+/// Derive an X25519 private key from an Ed25519 signing key per RFC 8032 / XEdDSA.
 ///
-/// This uses the Ed25519 private key seed (the first 32 bytes of the expanded secret)
-/// and applies X25519 clamping to produce a valid X25519 private key.
+/// Uses the SHA-512 expanded & clamped Ed25519 scalar (`signing_key.to_scalar_bytes()`)
+/// rather than the raw 32-byte seed, so the derived X25519 key does not expose the
+/// Ed25519 seed and matches `VerifyingKey::to_montgomery()` directly.
 fn ed25519_signing_key_to_x25519_private_key(signing_key: &SigningKey) -> [u8; 32] {
-    // The Ed25519 signing key's to_bytes() returns the seed (32 bytes)
-    let seed = signing_key.to_bytes();
-
-    // Apply X25519 clamping to the seed to get a valid X25519 private key
-    // This follows the same clamping rules as X25519:
-    // - Clear bit 0, 1, 2 of byte 0
-    // - Clear bit 7 of byte 31
-    // - Set bit 6 of byte 31
-    let mut x25519_private = seed;
-    x25519_private[0] &= 0b1111_1000;
-    x25519_private[31] &= 0b0111_1111;
-    x25519_private[31] |= 0b0100_0000;
-
-    x25519_private
+    signing_key.to_scalar_bytes()
 }
 
 /// Convert an Ed25519 public key to an X25519 public key.
@@ -176,15 +164,18 @@ pub struct X3DHPrivateBundle {
 
 impl zeroize::Zeroize for X3DHPrivateBundle {
     fn zeroize(&mut self) {
-        // SigningKey from ed25519-dalek does not implement Zeroize.
-        // Replace with a random key to overwrite the old one.
-        let mut rng = rand::rngs::StdRng::from_entropy();
-        self.identity_key = SigningKey::generate(&mut rng);
+        self.identity_key = SigningKey::from_bytes(&[0u8; 32]);
         self.identity_x25519_key.zeroize();
         self.signed_prekey.zeroize();
         if let Some(ref mut otpk) = self.one_time_prekey {
             otpk.zeroize();
         }
+    }
+}
+
+impl Drop for X3DHPrivateBundle {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(self);
     }
 }
 
@@ -228,44 +219,56 @@ impl X3DHInitiator {
         server_bundle: &X3DHPublicBundle,
     ) -> crate::Result<(SharedSecret, X3DHMaterial)> {
         // Derive X25519 private key from Ed25519 signing key for the client
-        let ik_client_x25519_private =
-            ed25519_signing_key_to_x25519_private_key(&self.identity_key.signing_key);
+        let ik_client_x25519_private = zeroize::Zeroizing::new(
+            ed25519_signing_key_to_x25519_private_key(&self.identity_key.signing_key),
+        );
 
         // Derive the X25519 public key from the client's Ed25519 identity key
         let ik_client_x25519_public =
-            X25519PublicKey::from(&X25519StaticSecret::from(ik_client_x25519_private));
+            X25519PublicKey::from(&X25519StaticSecret::from(*ik_client_x25519_private));
 
         // DH1: IK_client * SPK_server
-        let dh1 = x25519_diffie_hellman(&ik_client_x25519_private, &server_bundle.signed_prekey);
+        let dh1 = zeroize::Zeroizing::new(x25519_diffie_hellman(
+            &ik_client_x25519_private,
+            &server_bundle.signed_prekey,
+        )?);
 
         // DH2: EK_client * IK_server (using the X25519 identity key from server)
-        let dh2 = x25519_diffie_hellman(
-            &self.ephemeral_key.private_key.to_bytes(),
+        let ek_private = zeroize::Zeroizing::new(self.ephemeral_key.private_key.to_bytes());
+        let dh2 = zeroize::Zeroizing::new(x25519_diffie_hellman(
+            &ek_private,
             &server_bundle.identity_x25519_key,
-        );
+        )?);
 
         // DH3: EK_client * SPK_server
-        let dh3 = x25519_diffie_hellman(
-            &self.ephemeral_key.private_key.to_bytes(),
+        let dh3 = zeroize::Zeroizing::new(x25519_diffie_hellman(
+            &ek_private,
             &server_bundle.signed_prekey,
-        );
+        )?);
 
         // DH4: EK_client * OPK_server (if available)
-        let dh4 = server_bundle.one_time_prekey.map(|opk| {
-            x25519_diffie_hellman(&self.ephemeral_key.private_key.to_bytes(), &opk)
-        });
+        let dh4 = match server_bundle.one_time_prekey {
+            Some(opk) => Some(zeroize::Zeroizing::new(x25519_diffie_hellman(
+                &ek_private,
+                &opk,
+            )?)),
+            None => None,
+        };
 
-        // Concatenate DH results
-        let mut dh_concat = Vec::with_capacity(32 * if dh4.is_some() { 4 } else { 3 });
-        dh_concat.extend_from_slice(&dh1);
-        dh_concat.extend_from_slice(&dh2);
-        dh_concat.extend_from_slice(&dh3);
-        if let Some(dh4) = &dh4 {
-            dh_concat.extend_from_slice(dh4);
-        }
+        // Concatenate DH results on a zeroized stack buffer
+        let mut dh_concat = zeroize::Zeroizing::new([0u8; 128]);
+        dh_concat[0..32].copy_from_slice(&*dh1);
+        dh_concat[32..64].copy_from_slice(&*dh2);
+        dh_concat[64..96].copy_from_slice(&*dh3);
+        let dh_len = if let Some(ref dh4) = dh4 {
+            dh_concat[96..128].copy_from_slice(&**dh4);
+            128
+        } else {
+            96
+        };
 
         // Derive shared secret using HKDF
-        let shared_secret = derive_shared_secret(&dh_concat);
+        let shared_secret = derive_shared_secret(&dh_concat[..dh_len]);
 
         let material = X3DHMaterial {
             ephemeral_public: self.ephemeral_key.public_key.to_bytes(),
@@ -377,42 +380,55 @@ impl X3DHResponder {
         used_one_time_prekey: bool,
     ) -> crate::Result<SharedSecret> {
         // DH1: SPK_server * IK_client
-        let dh1 = x25519_diffie_hellman(
-            &self.private_bundle.signed_prekey.to_bytes(),
+        let spk_bytes = zeroize::Zeroizing::new(self.private_bundle.signed_prekey.to_bytes());
+        let ik_x25519_bytes = zeroize::Zeroizing::new(self.private_bundle.identity_x25519_key.to_bytes());
+
+        let dh1 = zeroize::Zeroizing::new(x25519_diffie_hellman(
+            &spk_bytes,
             client_identity_x25519,
-        );
+        )?);
 
         // DH2: IK_server * EK_client
-        let dh2 = x25519_diffie_hellman(
-            &self.private_bundle.identity_x25519_key.to_bytes(),
+        let dh2 = zeroize::Zeroizing::new(x25519_diffie_hellman(
+            &ik_x25519_bytes,
             client_ephemeral,
-        );
+        )?);
 
         // DH3: SPK_server * EK_client
-        let dh3 = x25519_diffie_hellman(
-            &self.private_bundle.signed_prekey.to_bytes(),
+        let dh3 = zeroize::Zeroizing::new(x25519_diffie_hellman(
+            &spk_bytes,
             client_ephemeral,
-        );
+        )?);
 
         // DH4: OPK_server * EK_client (if client used an OTPK)
         let dh4 = if used_one_time_prekey {
-            self.private_bundle.one_time_prekey.as_ref().map(|opk| {
-                x25519_diffie_hellman(&opk.to_bytes(), client_ephemeral)
-            })
+            match self.private_bundle.one_time_prekey.as_ref() {
+                Some(opk) => {
+                    let opk_bytes = zeroize::Zeroizing::new(opk.to_bytes());
+                    Some(zeroize::Zeroizing::new(x25519_diffie_hellman(
+                        &opk_bytes,
+                        client_ephemeral,
+                    )?))
+                }
+                None => None,
+            }
         } else {
             None
         };
 
-        // Concatenate DH results
-        let mut dh_concat = Vec::with_capacity(32 * if dh4.is_some() { 4 } else { 3 });
-        dh_concat.extend_from_slice(&dh1);
-        dh_concat.extend_from_slice(&dh2);
-        dh_concat.extend_from_slice(&dh3);
-        if let Some(dh4) = &dh4 {
-            dh_concat.extend_from_slice(dh4);
-        }
+        // Concatenate DH results on a zeroized stack buffer
+        let mut dh_concat = zeroize::Zeroizing::new([0u8; 128]);
+        dh_concat[0..32].copy_from_slice(&*dh1);
+        dh_concat[32..64].copy_from_slice(&*dh2);
+        dh_concat[64..96].copy_from_slice(&*dh3);
+        let dh_len = if let Some(ref dh4) = dh4 {
+            dh_concat[96..128].copy_from_slice(&**dh4);
+            128
+        } else {
+            96
+        };
 
-        let shared_secret = derive_shared_secret(&dh_concat);
+        let shared_secret = derive_shared_secret(&dh_concat[..dh_len]);
 
         Ok(shared_secret)
     }
@@ -477,18 +493,42 @@ pub struct X3DHMaterial {
     pub one_time_prekey: Option<[u8; 32]>,
 }
 
-/// Perform X25519 Diffie-Hellman
-fn x25519_diffie_hellman(private_key: &[u8; 32], public_key: &[u8; 32]) -> [u8; 32] {
+/// Mix a fresh server ephemeral X25519 exchange (`DH(EK_client, EK_server)`)
+/// into the X3DH shared secret for two-sided inner forward secrecy and replay freshness.
+pub fn mix_server_ephemeral(
+    x3dh_secret: &SharedSecret,
+    local_ephemeral_private: &[u8; 32],
+    remote_ephemeral_public: &[u8; 32],
+) -> crate::Result<SharedSecret> {
+    let dh_eph = zeroize::Zeroizing::new(x25519_diffie_hellman(
+        local_ephemeral_private,
+        remote_ephemeral_public,
+    )?);
+    let mut ikm = zeroize::Zeroizing::new([0u8; 64]);
+    ikm[..32].copy_from_slice(x3dh_secret);
+    ikm[32..].copy_from_slice(&*dh_eph);
+    let mut out = [0u8; 32];
+    super::hkdf_derive_into(&[], &*ikm, b"R-VPN-v2 ForwardSecrecy", &mut out);
+    Ok(out)
+}
+
+/// Perform X25519 Diffie-Hellman, rejecting low-order / non-contributory points.
+fn x25519_diffie_hellman(private_key: &[u8; 32], public_key: &[u8; 32]) -> crate::Result<[u8; 32]> {
     let private = X25519StaticSecret::from(*private_key);
     let public = X25519PublicKey::from(*public_key);
-    *private.diffie_hellman(&public).as_bytes()
+    let shared = private.diffie_hellman(&public);
+    if !shared.was_contributory() {
+        return Err(crate::Error::InvalidKey(
+            "Non-contributory X25519 public key (low-order or zero point)".to_string(),
+        ));
+    }
+    Ok(*shared.as_bytes())
 }
 
 /// Derive shared secret from DH results
 fn derive_shared_secret(dh_results: &[u8]) -> SharedSecret {
     let mut result = [0u8; 32];
-    let derived = hkdf_derive(&[], dh_results, b"R-VPN-v1 X3DH", 32);
-    result.copy_from_slice(&derived);
+    super::hkdf_derive_into(&[], dh_results, b"R-VPN-v1 X3DH", &mut result);
     result
 }
 
@@ -597,31 +637,13 @@ mod tests {
         // Create initiator (client)
         let initiator = X3DHInitiator::new();
 
-        // Client performs X3DH with the broken bundle (missing identity_x25519_key)
-        let (client_secret, material) = initiator.agree(&server_bundle_broken).unwrap();
-
-        // Server performs X3DH with its actual keys
-        let server_secret = responder
-            .agree(
-                &material.identity_x25519_public,
-                &material.ephemeral_public,
-                false, // no OTPK used
-            )
-            .unwrap();
-
-        // This will FAIL because the client used [0u8; 32] for IK_server
-        // but the server used its actual identity_x25519_key
-        println!("Client secret: {:?}", hex::encode(&client_secret[..8]));
-        println!("Server secret: {:?}", hex::encode(&server_secret[..8]));
-
-        // This assertion should fail, demonstrating the bug
-        if client_secret != server_secret {
-            println!("BUG REPRODUCED: Client and server secrets don't match!");
-            println!("This happens when identity_x25519_key is missing from the prekey bundle");
-        }
-
-        // For the test, we expect them to be different (demonstrating the bug)
-        assert_ne!(client_secret, server_secret, "This demonstrates the bug - secrets should NOT match when identity_x25519_key is missing");
+        // Client performs X3DH with the broken bundle (all-zero identity_x25519_key).
+        // With contributory point validation, this must be rejected immediately.
+        let err = initiator.agree(&server_bundle_broken);
+        assert!(
+            err.is_err(),
+            "Non-contributory all-zero identity_x25519_key must be rejected"
+        );
     }
 
     /// Test that shows the fix - when identity_x25519_key is properly included

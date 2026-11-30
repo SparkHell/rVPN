@@ -564,19 +564,26 @@ async fn test_flow_writer_emits_window_update() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(5), peer.read_exact(&mut received)).await??;
     assert_eq!(received, expected);
 
-    // Each write produced a WindowUpdate granting exactly the bytes written.
-    for chunk in &chunks {
+    // WindowUpdates may be coalesced across consecutive writes, but the total
+    // credits granted must equal the exact number of bytes written.
+    let mut granted: u32 = 0;
+    while granted < expected.len() as u32 {
         let msg = tokio::time::timeout(Duration::from_secs(5), control_rx.recv())
             .await?
             .expect("control channel closed early");
-        assert_eq!(
-            msg,
+        match msg {
             ControlMessage::WindowUpdate {
-                flow_id,
-                window_size: chunk.len() as u32
+                flow_id: fid,
+                window_size,
+            } => {
+                assert_eq!(fid, flow_id);
+                assert!(window_size > 0);
+                granted += window_size;
             }
-        );
+            other => panic!("expected WindowUpdate, got {:?}", other),
+        }
     }
+    assert_eq!(granted, expected.len() as u32);
 
     // Removing the flow drops the queue sender; the writer drains and exits.
     flows.lock().await.remove(&flow_id);

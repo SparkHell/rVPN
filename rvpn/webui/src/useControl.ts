@@ -7,12 +7,26 @@ type Pending = {
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
 }
+export type AuthState = {
+  checking: boolean
+  required: boolean
+  configured: boolean
+  authenticated: boolean
+}
+
 export function useControl() {
   const [connected, setConnected] = useState(false)
   const [session, setSession] = useState<Session | null>(null)
   const [stats, setStats] = useState<Stats | null>(null)
   const [error, setError] = useState('')
   const [pausedReason, setPausedReason] = useState('')
+  const [auth, setAuth] = useState<AuthState>({
+    checking: true,
+    required: false,
+    configured: false,
+    authenticated: true,
+  })
+  const [authNonce, setAuthNonce] = useState(0)
   const socket = useRef<WebSocket | null>(null)
   const pending = useRef(new Map<number, Pending>())
   const sequence = useRef(0)
@@ -29,7 +43,7 @@ export function useControl() {
       pending.current.clear()
     }
     function connect() {
-      if (paused.current) return
+      if (paused.current || disposed) return
       const ws = new WebSocket(
         `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`,
       )
@@ -69,20 +83,71 @@ export function useControl() {
         if (disposed || socket.current !== ws || paused.current) return
         setConnected(false)
         failPending()
-        retry = setTimeout(connect, Math.min(1000 * 2 ** attempt++, 10000))
+        const baseDelay = Math.min(1000 * 2 ** Math.min(attempt++, 5), 10000)
+        const jitter = Math.floor(Math.random() * 250)
+        retry = setTimeout(connect, baseDelay + jitter)
       }
       ws.onerror = () => {
         if (!disposed && socket.current === ws)
           setError('暂时无法连接客户端，正在重试…')
       }
     }
-    connect()
+    fetch('/api/auth/status', { credentials: 'same-origin' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((status) => {
+        if (disposed) return
+        if (status && status.required && !status.authenticated) {
+          setAuth({
+            checking: false,
+            required: true,
+            configured: !!status.configured,
+            authenticated: false,
+          })
+          return
+        }
+        setAuth({
+          checking: false,
+          required: !!status?.required,
+          configured: !!status?.configured,
+          authenticated: true,
+        })
+        connect()
+      })
+      .catch(() => {
+        if (disposed) return
+        setAuth({
+          checking: false,
+          required: false,
+          configured: false,
+          authenticated: true,
+        })
+        connect()
+      })
     return () => {
       disposed = true
       clearTimeout(retry)
       socket.current?.close()
       failPending()
     }
+  }, [authNonce])
+  const authenticate = useCallback(async (password: string, setup: boolean) => {
+    const res = await fetch(setup ? '/api/auth/setup' : '/api/auth/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok || !data?.ok) {
+      throw new Error(data?.error || '认证失败')
+    }
+    setAuth({
+      checking: false,
+      required: true,
+      configured: true,
+      authenticated: true,
+    })
+    setAuthNonce((n) => n + 1)
   }, [])
   const request = useCallback(
     (method: string, payload: Record<string, unknown> = {}) =>
@@ -105,6 +170,11 @@ export function useControl() {
     paused.current = true
     setPausedReason(reason)
     socket.current?.close()
+    for (const item of pending.current.values()) {
+      clearTimeout(item.timer)
+      item.reject(new Error('程序连接已断开'))
+    }
+    pending.current.clear()
     setConnected(false)
     setError('')
   }, [])
@@ -117,5 +187,7 @@ export function useControl() {
     request,
     pause,
     pausedReason,
+    auth,
+    authenticate,
   }
 }

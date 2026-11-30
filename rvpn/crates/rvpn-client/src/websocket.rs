@@ -436,7 +436,10 @@ async fn dial_tls(
         )
         .await
         {
-            Ok(tcp) => tcp,
+            Ok(tcp) => {
+                let _ = tcp.set_nodelay(true);
+                tcp
+            }
             Err(error) => {
                 last_error = error;
                 continue;
@@ -492,13 +495,45 @@ where
                                 let _ = write.flush().await;
                                 break;
                             }
-                            let is_close = matches!(msg, Message::Close(_));
+                            let mut is_close = matches!(msg, Message::Close(_));
                             if is_close { closing.store(true, std::sync::atomic::Ordering::Release); }
-                            if let Err(e) = write.send(msg).await {
+                            if let Err(e) = write.feed(msg).await {
                                 match e {
                                     tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed
                                     | tungstenite::Error::Protocol(tungstenite::error::ProtocolError::SendAfterClosing) => tracing::debug!("WebSocket already closing"),
                                     other => tracing::error!("WebSocket send error: {}", other),
+                                }
+                                break;
+                            }
+                            // Batch any already-queued messages into a single TLS/TCP flush
+                            if !is_close {
+                                for _ in 0..31 {
+                                    match rx_from_app.try_recv() {
+                                        Ok(next_msg) => {
+                                            if matches!(next_msg, Message::Close(_)) {
+                                                closing.store(true, std::sync::atomic::Ordering::Release);
+                                                is_close = true;
+                                            }
+                                            if let Err(e) = write.feed(next_msg).await {
+                                                match e {
+                                                    tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed
+                                                    | tungstenite::Error::Protocol(tungstenite::error::ProtocolError::SendAfterClosing) => tracing::debug!("WebSocket already closing"),
+                                                    other => tracing::error!("WebSocket send error: {}", other),
+                                                }
+                                                is_close = true;
+                                                break;
+                                            }
+                                            if is_close { break; }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            if let Err(e) = write.flush().await {
+                                match e {
+                                    tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed
+                                    | tungstenite::Error::Protocol(tungstenite::error::ProtocolError::SendAfterClosing) => tracing::debug!("WebSocket already closing"),
+                                    other => tracing::error!("WebSocket flush error: {}", other),
                                 }
                                 break;
                             }

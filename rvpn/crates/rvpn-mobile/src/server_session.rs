@@ -872,14 +872,17 @@ impl ServerSession {
 
                 match server_hello {
                     HandshakeMessage::ServerHello {
-                        ephemeral_key: _server_ephemeral,
+                        ephemeral_key: server_ephemeral_key,
                         identity_key: server_identity_key,
                         signed_prekey: server_signed_prekey,
                         prekey_signature: server_prekey_signature,
                     } => {
                         debug!("[IosTun] Received ServerHello with ephemeral key");
 
-                        // Build a bundle from the SERVER'S ACTUAL KEYS (not the pre-loaded bundle)
+                        let server_ephemeral: [u8; 32] =
+                            server_ephemeral_key.as_slice().try_into().map_err(|_| {
+                                anyhow::anyhow!("Server ephemeral key has invalid length")
+                            })?;
                         let server_identity_key: [u8; 32] =
                             server_identity_key.as_slice().try_into().map_err(|_| {
                                 anyhow::anyhow!("Server identity key has invalid length")
@@ -893,6 +896,16 @@ impl ServerSession {
                             .try_into()
                             .map_err(|_| anyhow::anyhow!("Prekey signature has invalid length"))?;
 
+                        // Enforce server identity key pin match against configured bundle
+                        if !rvpn_core::crypto::constant_time_eq(
+                            &server_identity_key,
+                            &self.server_bundle.identity_key,
+                        ) {
+                            anyhow::bail!(
+                                "Server identity key mismatch against configured prekey bundle"
+                            );
+                        }
+
                         // Verify the Ed25519 signature on signed_prekey using the server's identity_key
                         let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(
                             &server_identity_key,
@@ -904,23 +917,12 @@ impl ServerSession {
                             .map_err(|e| anyhow::anyhow!("Invalid prekey signature: {}", e))?;
                         debug!("[IosTun] Server prekey signature verified");
 
-                        // For the X3DH key agreement, we need the server's identity_x25519_key which is
-                        // derived from the server's Ed25519 *private* key. We can't derive it from the
-                        // Ed25519 *public* key sent in ServerHello, so use the pre-loaded bundle's value.
-                        let server_identity_x25519_key = self.server_bundle.identity_x25519_key;
-
-                        // Bundle for X3DH key agreement — uses pre-loaded identity_x25519_key
-                        // but the actual signed_prekey from the ServerHello (signature-verified above)
                         let server_bundle_from_hello = X3DHPublicBundle {
                             identity_key: server_identity_key,
-                            identity_x25519_key: server_identity_x25519_key,
+                            identity_x25519_key: verifying_key.to_montgomery().to_bytes(),
                             signed_prekey: server_signed_prekey,
                             prekey_signature,
                             one_time_prekey: None,
-                            // Handshake path doesn't propagate rotation
-                            // metadata (yet); the pre-loaded bundle from
-                            // disk carries those fields and drives TOFU
-                            // enforcement in IosTunClient::new.
                             identity_key_version: self.server_bundle.identity_key_version,
                             rotation_signature: self.server_bundle.rotation_signature,
                         };
@@ -930,12 +932,16 @@ impl ServerSession {
                             .agree(&server_bundle_from_hello)
                             .context("X3DH key agreement failed")?;
 
-                        debug!("[IosTun] X3DH shared secret derived successfully");
+                        let session_secret = rvpn_core::crypto::x3dh::mix_server_ephemeral(
+                            &shared_secret,
+                            &initiator.ephemeral_key.private_key.to_bytes(),
+                            &server_ephemeral,
+                        )
+                        .context("Ephemeral forward-secrecy mix failed")?;
 
-                        // Initialize Double Ratchet as Alice (initiator)
-                        // In X3DH, the server (Bob) doesn't generate an ephemeral key.
-                        // The _server_ephemeral field is empty - init_alice doesn't use this parameter.
-                        let ratchet = DoubleRatchet::init_alice(shared_secret, [0u8; 32]);
+                        debug!("[IosTun] X3DH + ephemeral session secret derived successfully");
+
+                        let ratchet = DoubleRatchet::init_alice(session_secret, server_ephemeral);
 
                         info!("[IosTun] Double Ratchet initialized as Alice (initiator)");
 
@@ -1809,7 +1815,6 @@ impl ServerSession {
         if padding_len > 0 {
             let old_len = bufs.padded.len();
             bufs.padded.resize(old_len + padding_len, 0);
-            StdRng::from_entropy().fill_bytes(&mut bufs.padded[old_len..]);
         }
         bufs.padded
             .extend_from_slice(&(padding_len as u16).to_be_bytes());

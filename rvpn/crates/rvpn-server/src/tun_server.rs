@@ -48,6 +48,16 @@ struct LeaseEntry {
     expires_at: Instant,
 }
 
+/// Internal state of `IpPool` protected by a single mutex to prevent AB-BA lock-order deadlocks.
+struct IpPoolInner {
+    /// Available IPv4 addresses (excludes gateway and reserved)
+    available: Vec<IpAddr>,
+    /// Currently allocated leases (IPv4 -> LeaseEntry)
+    allocated: HashMap<IpAddr, LeaseEntry>,
+    /// Reverse index for O(1) sticky lease lookup (client_id -> IPv4)
+    by_client: HashMap<String, IpAddr>,
+}
+
 /// IP address pool with DHCP-style allocation and lease management
 struct IpPool {
     /// Lease duration
@@ -56,10 +66,8 @@ struct IpPool {
     v4_gateway: std::net::Ipv4Addr,
     /// Optional IPv6 gateway address (paired 1:1 with IPv4 leases by offset)
     v6_gateway: Option<std::net::Ipv6Addr>,
-    /// Available IPv4 addresses (excludes gateway and reserved)
-    available: std::sync::Mutex<Vec<IpAddr>>,
-    /// Currently allocated leases (IPv4 -> LeaseEntry)
-    allocated: std::sync::Mutex<HashMap<IpAddr, LeaseEntry>>,
+    /// Consolidated lock-free-of-deadlock pool state
+    inner: std::sync::Mutex<IpPoolInner>,
 }
 
 impl IpPool {
@@ -67,21 +75,33 @@ impl IpPool {
     fn new(network: &str, network_v6: Option<&str>, lease_duration: Duration) -> Result<Self> {
         let (gateway_ip, prefix) = parse_cidr(network)?;
 
-        if prefix < 24 {
-            anyhow::bail!("IP pool requires /24 or smaller prefix");
+        if prefix < 16 || prefix > 30 {
+            anyhow::bail!("IP pool requires prefix between /16 and /30");
         }
 
-        // Calculate the number of usable IPs
-        // For /24, we have 256 IPs total: .0 (network), .1 (gateway), .2-.254 (usable), .255 (broadcast)
-        let host_bits = 32 - prefix as u32;
-        let total_hosts = (1u32 << host_bits) as usize;
+        // Calculate the number of usable IPs in the subnet using safe u32 arithmetic.
+        // .0 = network, .1 = gateway, .2..=(broadcast-1) = usable, last = broadcast
+        let net4 = ip_network::Ipv4Network::new_truncate(gateway_ip, prefix)
+            .with_context(|| format!("Invalid IPv4 TUN subnet: {}", network))?;
+        let base_u32 = u32::from(net4.network_address());
+        let broadcast_u32 = u32::from(net4.broadcast_address());
+        let gw_u32 = u32::from(gateway_ip);
+        let first_usable = gw_u32.saturating_add(1).max(base_u32.saturating_add(2));
+        let last_usable = broadcast_u32.saturating_sub(1);
+        anyhow::ensure!(
+            first_usable <= last_usable,
+            "IPv4 TUN subnet {} has no usable host addresses",
+            network
+        );
+        let usable_count = (last_usable - first_usable + 1) as usize;
+        let max_offset_from_gw = (last_usable - gw_u32) as u128;
 
         let v6_gateway = if let Some(cidr_v6) = network_v6 {
             let (gw6, prefix6) = parse_cidr_v6(cidr_v6)?;
             let net6 = ip_network::Ipv6Network::new_truncate(gw6, prefix6)
                 .with_context(|| format!("Invalid IPv6 TUN subnet: {}", cidr_v6))?;
             let max_end = u128::from(gw6)
-                .checked_add(total_hosts as u128)
+                .checked_add(max_offset_from_gw)
                 .ok_or_else(|| anyhow::anyhow!("IPv6 TUN address overflows address space"))?;
             anyhow::ensure!(
                 max_end <= u128::from(net6.last_address()),
@@ -94,33 +114,25 @@ impl IpPool {
             None
         };
 
-        // Start from .2 (after gateway) to leave room for static routes
-        // Gateway is .1, first usable is .2
-        let start_offset = 2;
-
-        let mut available = Vec::with_capacity(total_hosts.saturating_sub(start_offset + 2));
-
-        for i in start_offset..(total_hosts - 2) {
-            let ip = IpAddr::V4(std::net::Ipv4Addr::new(
-                gateway_ip.octets()[0],
-                gateway_ip.octets()[1],
-                gateway_ip.octets()[2],
-                gateway_ip.octets()[3] + i as u8,
-            ));
-            available.push(ip);
+        let mut available = Vec::with_capacity(usable_count);
+        for ip_u32 in first_usable..=last_usable {
+            if ip_u32 != gw_u32 {
+                available.push(IpAddr::V4(std::net::Ipv4Addr::from(ip_u32)));
+            }
         }
 
-        // Reverse available IPs so allocation uses ascending order (pop takes from end)
-        // Pool is built [3, 4, 5...254]; after reverse becomes [254, 253, 252...3]
-        // Now pop() gives 3 first (ascending), then 4, etc.
+        // Reverse available IPs so pop() allocates in ascending order
         available.reverse();
 
         Ok(Self {
             lease_duration,
             v4_gateway: gateway_ip,
             v6_gateway,
-            available: std::sync::Mutex::new(available),
-            allocated: std::sync::Mutex::new(HashMap::new()),
+            inner: std::sync::Mutex::new(IpPoolInner {
+                available,
+                allocated: HashMap::new(),
+                by_client: HashMap::new(),
+            }),
         })
     }
 
@@ -151,20 +163,21 @@ impl IpPool {
 
     /// Allocate an IP address for a client
     fn allocate(&self, client_id: &str) -> Option<IpAddr> {
-        let mut available = self.available.lock().unwrap();
-        let mut allocated = self.allocated.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        let now = Instant::now();
 
-        // Check if client already has a lease
-        if let Some((ip, entry)) = allocated.iter_mut().find(|(_, e)| e.client_id == client_id) {
-            // Extend existing lease
-            entry.expires_at = Instant::now() + self.lease_duration;
-            return Some(*ip);
+        // O(1) sticky lease lookup
+        if let Some(&ip) = inner.by_client.get(client_id) {
+            if let Some(entry) = inner.allocated.get_mut(&ip) {
+                entry.expires_at = now + self.lease_duration;
+                return Some(ip);
+            }
+            inner.by_client.remove(client_id);
         }
 
         // Allocate new IP from available pool
-        let ip = available.pop()?;
-        let now = Instant::now();
-        allocated.insert(
+        let ip = inner.available.pop()?;
+        inner.allocated.insert(
             ip,
             LeaseEntry {
                 client_id: client_id.to_string(),
@@ -172,39 +185,32 @@ impl IpPool {
                 expires_at: now + self.lease_duration,
             },
         );
+        inner.by_client.insert(client_id.to_string(), ip);
         Some(ip)
     }
 
     /// Release an IP address back to the pool
     /// Returns true if the IP was successfully released, false if it wasn't allocated
     fn release(&self, ip: IpAddr) -> bool {
-        let mut allocated = self.allocated.lock().unwrap();
-        if let Some(entry) = allocated.remove(&ip) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(entry) = inner.allocated.remove(&ip) {
             debug!("Released IP {} (was leased to {})", ip, entry.client_id);
-            drop(allocated);
-            let mut available = self.available.lock().unwrap();
-            available.push(ip);
+            inner.by_client.remove(&entry.client_id);
+            inner.available.push(ip);
             return true;
         }
-        // If not in allocated, it was never ours to release - this indicates a bug elsewhere
         warn!("Attempted to release IP {} that was not allocated!", ip);
         false
     }
 
     /// Extend leases that still have an active session; reclaim expired
-    /// leases that don't. `is_active` reports whether an IP currently has a
-    /// live connection (registered downlink sender). Active sessions can
-    /// live 24h+, so their leases are never reclaimed. A lease with no
-    /// active session is a reconnect gap: the IP is kept for the whole
-    /// lease duration (so a reconnecting client reclaims its previous
-    /// tunnel IP) and returned to the pool only once the lease expires.
-    /// Returns the number of reclaimed IPs.
+    /// leases that don't. Single-mutex acquisition eliminates AB-BA deadlocks.
     fn reclaim_expired(&self, is_active: impl Fn(&IpAddr) -> bool) -> usize {
-        let mut allocated = self.allocated.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         let now = Instant::now();
         let mut reclaimed = Vec::new();
 
-        for (ip, entry) in allocated.iter_mut() {
+        for (ip, entry) in inner.allocated.iter_mut() {
             if is_active(ip) {
                 if entry.expires_at <= now {
                     entry.expires_at = now + self.lease_duration;
@@ -214,15 +220,11 @@ impl IpPool {
             }
         }
 
-        if reclaimed.is_empty() {
-            return 0;
-        }
-
-        let mut available = self.available.lock().unwrap();
         for ip in &reclaimed {
-            if let Some(entry) = allocated.remove(ip) {
+            if let Some(entry) = inner.allocated.remove(ip) {
                 debug!("Reclaimed expired lease {} (was leased to {})", ip, entry.client_id);
-                available.push(*ip);
+                inner.by_client.remove(&entry.client_id);
+                inner.available.push(*ip);
             }
         }
         reclaimed.len()
@@ -231,13 +233,13 @@ impl IpPool {
     /// Get the number of available IPs
     #[allow(dead_code)]
     fn available_count(&self) -> usize {
-        self.available.lock().unwrap().len()
+        self.inner.lock().unwrap().available.len()
     }
 
     /// Get the number of currently leased IPs
     #[allow(dead_code)]
     fn leased_count(&self) -> usize {
-        self.allocated.lock().unwrap().len()
+        self.inner.lock().unwrap().allocated.len()
     }
 }
 
@@ -415,10 +417,10 @@ impl TunServer {
         // Pool ownership check (defense in depth — the sender check below is
         // the real guard against the reconnect race).
         let pool_client_id = {
-            let allocated = self.ip_pool.allocated.lock().unwrap();
+            let inner = self.ip_pool.inner.lock().unwrap();
             self.ip_pool
                 .lease_key(client_ip)
-                .and_then(|key| allocated.get(&key).map(|e| e.client_id.clone()))
+                .and_then(|key| inner.allocated.get(&key).map(|e| e.client_id.clone()))
         };
 
         if let Some(owner) = pool_client_id {
@@ -582,8 +584,8 @@ impl TunServer {
         client_senders: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<Vec<u8>>>>>,
         mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
     ) -> Result<()> {
-        let mtu = 1420; // Default MTU, could be passed as parameter if needed
-        let mut buf = vec![0u8; mtu as usize + 100];
+        // Size read buffer to full IP packet max so MTU > 1420 or GRO frames are never truncated.
+        let mut buf = vec![0u8; 65536];
 
         info!("Starting TUN read loop");
 
@@ -592,11 +594,11 @@ impl TunServer {
                 result = device.recv(&mut buf) => {
                     match result {
                         Ok(n) if n > 0 => {
-                            let packet = buf[..n].to_vec();
-                            debug!("Read {} bytes from TUN interface", n);
+                            let raw = &buf[..n];
+                            trace!("Read {} bytes from TUN interface", n);
 
-                            // Parse destination IP from packet to route to correct client
-                            if let Some(dst_ip) = Self::parse_destination_ip(&packet) {
+                            // Parse destination IP before copying the packet onto the heap
+                            if let Some(dst_ip) = Self::parse_destination_ip(raw) {
                                 trace!("Routing {} bytes from TUN to {}", n, dst_ip);
                                 let senders = client_senders.read().await;
 
@@ -605,13 +607,7 @@ impl TunServer {
                                     let sender = sender.clone();
                                     drop(senders);
 
-                                    // Send without blocking: this loop is shared
-                                    // by ALL clients, so blocking on a stalled
-                                    // client's full queue would head-of-line
-                                    // block everyone's downlink. Overflow means
-                                    // that client is stalled; TCP retransmits
-                                    // recover the dropped packet.
-                                    match sender.try_send(packet) {
+                                    match sender.try_send(raw.to_vec()) {
                                         Ok(()) => {}
                                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                                             debug!(
@@ -620,7 +616,7 @@ impl TunServer {
                                             );
                                         }
                                         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                                            error!(
+                                            debug!(
                                                 "Packet channel for {} closed - removing stale sender",
                                                 dst_ip
                                             );
@@ -629,7 +625,7 @@ impl TunServer {
                                         }
                                     }
                                 } else {
-                                    warn!("TUN READ: No channel registered for destination IP {} - packet dropped!", dst_ip);
+                                    debug!("TUN READ: No channel registered for destination IP {} - packet dropped", dst_ip);
                                 }
                             } else {
                                 debug!("TUN READ: Could not parse destination IP from packet");

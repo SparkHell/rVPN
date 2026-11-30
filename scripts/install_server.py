@@ -97,7 +97,11 @@ def has_unit(name):
 def caddy_command(*args, capture=False):
     if caddy_ech.DROPIN.exists():
         if args[0] == "validate":
-            credentials = dict(line.split("=", 1) for line in caddy_ech.ENV.read_text().splitlines())
+            credentials = dict(
+                line.split("=", 1)
+                for line in caddy_ech.ENV.read_text().splitlines()
+                if "=" in line and not line.lstrip().startswith("#")
+            )
             return caddy_ech.validate(caddy_ech.BINARY, CADDY, credentials)
         return run(str(caddy_ech.BINARY), *args, capture=capture)
     return run("caddy", *args, capture=capture)

@@ -22,12 +22,11 @@ use rvpn_core::crypto::IdentityKey;
 
 struct DnsProxyState {
     query_tx: tokio::sync::mpsc::Sender<DnsQueryRequest>,
-    _runtime_handle: tokio::runtime::Handle,
 }
 
 struct DnsQueryRequest {
     query_bytes: Vec<u8>,
-    response_tx: tokio::sync::oneshot::Sender<Result<Vec<u8>, String>>,
+    response_tx: std::sync::mpsc::SyncSender<Result<Vec<u8>, String>>,
 }
 
 static DNS_PROXY_STATE: OnceLock<Mutex<Option<DnsProxyState>>> = OnceLock::new();
@@ -225,11 +224,20 @@ pub unsafe extern "C" fn rvpn_dns_proxy_start(config_json: *const c_char) -> c_i
 
                 tracing::info!("[DNS_PROXY] DNS server created, entering query loop");
 
-                // Query loop — receives queries from FFI, resolves, returns
+                // Query loop — resolve concurrently (bounded to 64 in-flight queries)
+                // so a single slow upstream query does not head-of-line block others.
+                let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
                 while let Some(req) = query_rx.recv().await {
                     let server = dns_server.clone();
-                    let result = server.resolve_raw(&req.query_bytes).await;
-                    let _ = req.response_tx.send(result.map_err(|e| e.to_string()));
+                    let sem = semaphore.clone();
+                    tokio::spawn(async move {
+                        let _permit = match sem.acquire_owned().await {
+                            Ok(p) => p,
+                            Err(_) => return,
+                        };
+                        let result = server.resolve_raw(&req.query_bytes).await;
+                        let _ = req.response_tx.try_send(result.map_err(|e| e.to_string()));
+                    });
                 }
 
                 tracing::info!("[DNS_PROXY] Query loop exited");
@@ -239,10 +247,7 @@ pub unsafe extern "C" fn rvpn_dns_proxy_start(config_json: *const c_char) -> c_i
     match result {
         Ok(_) => {
             let mut state = get_state().lock().unwrap();
-            *state = Some(DnsProxyState {
-                query_tx,
-                _runtime_handle: tokio::runtime::Handle::current(),
-            });
+            *state = Some(DnsProxyState { query_tx });
             tracing::info!("[DNS_PROXY] Started successfully");
             0
         }
@@ -309,8 +314,8 @@ pub unsafe extern "C" fn rvpn_dns_resolve(
         }
     };
 
-    // Create oneshot channel for response
-    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    // Create synchronous bounded channel for response (zero OS threads / runtimes per query)
+    let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
 
     // Send query
     let request = DnsQueryRequest {
@@ -325,34 +330,15 @@ pub unsafe extern "C" fn rvpn_dns_resolve(
         return -1;
     }
 
-    // Block on response with timeout
-    // Since we can't use tokio::time::timeout outside a Tokio runtime,
-    // use a simple thread join with a timeout.
-    let thread_handle = std::thread::spawn(move || -> Option<Result<Vec<u8>, String>> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
-        match rt {
-            Ok(rt) => {
-                let result = rt.block_on(response_rx);
-                result.ok()
-            }
-            Err(_) => None,
-        }
-    });
-
-    // Wait up to 5 seconds
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let response = loop {
-        if thread_handle.is_finished() {
-            break thread_handle.join();
-        }
-        if std::time::Instant::now() >= deadline {
+    // Block directly on the sync channel with a 5-second timeout (no polling sleep)
+    let response = match response_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(res) => Ok(Some(res)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             super::ios_tun_ffi::set_last_error("DNS resolve timeout (5s)");
             *out_len = 0;
             return -1;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
     };
 
     match response {

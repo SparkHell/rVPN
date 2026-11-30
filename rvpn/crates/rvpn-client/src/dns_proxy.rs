@@ -640,15 +640,17 @@ impl DnsProxy {
 
                             let qid = dns_response.query_id;
                             if let Some(pq) = pending.remove(&qid) {
-                                // Cache successful responses to avoid redundant tunnel round-trips
+                                // Cache successful responses (both IPv4 and IPv6) to avoid redundant tunnel round-trips
                                 if dns_response.success {
-                                    let ips: Vec<IpAddr> = dns_response
-                                        .ipv4_addrs
-                                        .iter()
-                                        .map(|ip| IpAddr::V4(*ip))
-                                        .collect();
-                                    let ttl = Duration::from_secs(dns_response.ttl as u64);
-                                    self.dns_resolver.store_with_ttl(&pq.domain, ips, ttl).await;
+                                    let mut ips: Vec<IpAddr> = Vec::with_capacity(
+                                        dns_response.ipv4_addrs.len() + dns_response.ipv6_addrs.len(),
+                                    );
+                                    ips.extend(dns_response.ipv4_addrs.iter().map(|ip| IpAddr::V4(*ip)));
+                                    ips.extend(dns_response.ipv6_addrs.iter().map(|ip| IpAddr::V6(*ip)));
+                                    if !ips.is_empty() {
+                                        let ttl = Duration::from_secs(dns_response.ttl as u64);
+                                        self.dns_resolver.store_with_ttl(&pq.domain, ips, ttl).await;
+                                    }
                                 }
                                 let _ = pq.tx.send(Some(dns_response));
                             }
@@ -745,22 +747,15 @@ async fn dns_handshake(
 
             match server_hello {
                 HandshakeMessage::ServerHello {
-                    ephemeral_key: _server_ephemeral,
+                    ephemeral_key: server_ephemeral_key,
                     identity_key: server_identity_key,
                     signed_prekey: server_signed_prekey,
                     prekey_signature: server_prekey_signature,
                 } => {
-                    // Use the SERVER'S ACTUAL wire values for X3DH.
-                    //
-                    // Previously this discarded every ServerHello key and ran
-                    // X3DH against the pre-loaded on-disk bundle. Whenever the
-                    // on-disk copy drifted from what the server was actually
-                    // running (any `rvpn-server prekey-bundle` regeneration),
-                    // chain keys diverged and the first Double Ratchet frame
-                    // failed AEAD auth right after a "successful" handshake.
-                    //
-                    // Mirrors StreamRelay::perform_handshake (commit 8234f819
-                    // fixed this for the SOCKS5 path but not the DNS path).
+                    let server_ephemeral: [u8; 32] = server_ephemeral_key
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("Server ephemeral key has invalid length"))?;
                     let server_identity_key: [u8; 32] = server_identity_key
                         .as_slice()
                         .try_into()
@@ -774,9 +769,17 @@ async fn dns_handshake(
                         .try_into()
                         .map_err(|_| anyhow::anyhow!("Prekey signature has invalid length"))?;
 
-                    // Verify the Ed25519 signature on signed_prekey using the
-                    // server's wire identity_key. Without this a MITM could
-                    // feed us any signed_prekey they liked.
+                    // Enforce server identity key pin match against configured bundle
+                    if !rvpn_core::crypto::constant_time_eq(
+                        &server_identity_key,
+                        &server_bundle.identity_key,
+                    ) {
+                        anyhow::bail!(
+                            "DNS handshake: server identity key mismatch against configured prekey bundle"
+                        );
+                    }
+
+                    // Verify the Ed25519 signature on signed_prekey using the server's wire identity_key.
                     let verifying_key = VerifyingKey::from_bytes(&server_identity_key)
                         .map_err(|e| anyhow::anyhow!("Invalid server identity key: {}", e))?;
                     let signature = Signature::from_bytes(&prekey_signature_bytes);
@@ -784,12 +787,9 @@ async fn dns_handshake(
                         .verify(&server_signed_prekey, &signature)
                         .map_err(|e| anyhow::anyhow!("Invalid prekey signature: {}", e))?;
 
-                    // identity_x25519_key can't be derived from the Ed25519
-                    // public alone; keep the pre-loaded value (it is
-                    // deterministic from the same identity).
                     let received_bundle = X3DHPublicBundle {
                         identity_key: server_identity_key,
-                        identity_x25519_key: server_bundle.identity_x25519_key,
+                        identity_x25519_key: verifying_key.to_montgomery().to_bytes(),
                         signed_prekey: server_signed_prekey,
                         prekey_signature: prekey_signature_bytes,
                         one_time_prekey: None,
@@ -801,9 +801,14 @@ async fn dns_handshake(
                         .agree(&received_bundle)
                         .context("X3DH key agreement failed")?;
 
-                    // In X3DH, the server (Bob) doesn't generate an ephemeral key.
-                    // We pass zeros since init_alice doesn't use this parameter.
-                    Ok(DoubleRatchet::init_alice(shared_secret, [0u8; 32]))
+                    let session_secret = rvpn_core::crypto::x3dh::mix_server_ephemeral(
+                        &shared_secret,
+                        &initiator.ephemeral_key.private_key.to_bytes(),
+                        &server_ephemeral,
+                    )
+                    .context("DNS handshake: ephemeral forward-secrecy mix failed")?;
+
+                    Ok(DoubleRatchet::init_alice(session_secret, server_ephemeral))
                 }
                 _ => Err(anyhow::anyhow!("Unexpected handshake message from server")),
             }
