@@ -443,7 +443,13 @@ impl Routes {
             self.set_capture(&mut state, address, false)?;
         }
         state.pins.insert(address);
-        state.blocked.remove(&address);
+        {
+            let mut blocked = self.blocked.write().unwrap_or_else(|e| e.into_inner());
+            if blocked.remove(&address) {
+                self.has_blocked
+                    .store(!blocked.is_empty(), std::sync::atomic::Ordering::Release);
+            }
+        }
         state.leases.remove(&address);
         Ok(())
     }
