@@ -48,7 +48,88 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'release' && github.event.release.tag_name || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
+
 jobs:
+  prepare_release:
+    name: Prepare release metadata
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+    steps:
+      - name: Determine release target
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "release" && "${{ github.event.release.tag_name }}" != "nightly" ]]; then
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "release_tag=${{ github.event.release.tag_name }}" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.ref }}" == "refs/heads/main" && ( "${{ github.event_name }}" == "push" || "${{ github.event_name }}" == "schedule" || "${{ github.event_name }}" == "workflow_dispatch" ) ]]; then
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "release_tag=nightly" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            echo "release_tag=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Prepare nightly prerelease
+        if: steps.meta.outputs.should_publish == 'true' && github.event_name != 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          date_utc="$(date -u +%Y%m%d)"
+          tag=nightly
+          title="Nightly ${date_utc} (${GITHUB_SHA:0:7})"
+          cat > nightly-notes.md <<EOF
+          Automated CLI client and server builds for Windows, Linux, and macOS.
+          Commit: ${GITHUB_SHA}
+          Linux binaries are fully statically linked. Windows binaries statically link the C/C++ runtime and import Windows system DLLs. macOS binaries use Apple system libraries and frameworks.
+          Client archives include refreshed routing rules, source hashes, and upstream license notices.
+          Client and server archives each include their corresponding example configuration.
+          See SHA256SUMS.txt for archive checksums. TUN routing requires platform-specific setup.
+          Each platform uploads its own assets independently as soon as its build and tests complete.
+          EOF
+
+          # Keep the tag aligned with the binaries; never create per-run tags.
+          if gh api "repos/${GH_REPO}/git/ref/tags/${tag}" --silent; then
+            gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/${tag}" \
+              -f sha="$GITHUB_SHA" -F force=true --silent
+          else
+            gh api --method POST "repos/${GH_REPO}/git/refs" \
+              -f ref="refs/tags/${tag}" -f sha="$GITHUB_SHA" --silent
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$title" --notes-file nightly-notes.md \
+              --prerelease --latest=false
+          else
+            gh release create "$tag" --verify-tag \
+              --title "$title" --notes-file nightly-notes.md --prerelease --latest=false
+          fi
+
+      - name: Remove superseded per-run nightly releases and tags
+        if: steps.meta.outputs.should_publish == 'true' && github.event_name != 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
+            --jq '.[] | select(.prerelease == true) | .tag_name' > old-nightlies.txt
+          while IFS= read -r tag; do
+            if [[ "$tag" =~ ^nightly-[0-9]{8}-[0-9]+$ ]]; then
+              gh release delete "$tag" --yes --cleanup-tag
+            fi
+          done < old-nightlies.txt
   webui:
     name: Build and test embedded control panel
     runs-on: ubuntu-24.04
@@ -88,10 +169,12 @@ jobs:
           if-no-files-found: error
 
   windows:
-    needs: [webui, rule_data]
+    needs: [webui, rule_data, prepare_release]
     name: rvpn-windows-x86_64
     runs-on: windows-latest
     timeout-minutes: 60
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: rvpn
@@ -270,8 +353,66 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+      - name: Verify linkage and package Windows release assets
+        run: |
+          python ../scripts/check-release-linkage.py windows-x86_64 target/release/rvpn.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python ../scripts/check-release-linkage.py windows-x86_64 target/release/rvpn-server.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path target/release/rules/easylist.txt) -or (Get-Item target/release/rules/easylist.txt).Length -eq 0) { throw 'Missing easylist.txt' }
+          if (-not (Test-Path target/release/rules/gfwlist.txt) -or (Get-Item target/release/rules/gfwlist.txt).Length -eq 0) { throw 'Missing gfwlist.txt' }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $distDir = (Resolve-Path dist).Path
+          Push-Location target/release
+          try {
+            Compress-Archive -Path rvpn.exe,rvpn.exe.sha256,client.toml.example,rules,wintun.dll,Wintun-LICENSE.txt `
+              -DestinationPath (Join-Path $distDir 'rvpn-client-windows-x86_64.zip') -Force
+            Compress-Archive -Path rvpn-server.exe,rvpn-server.exe.sha256,server.toml.example `
+              -DestinationPath (Join-Path $distDir 'rvpn-server-windows-x86_64.zip') -Force
+          } finally {
+            Pop-Location
+          }
+          $lines = @(
+            'rvpn-client-windows-x86_64.zip',
+            'rvpn-server-windows-x86_64.zip'
+          ) | ForEach-Object {
+            $h = (Get-FileHash (Join-Path $distDir $_) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $_"
+          }
+          [System.IO.File]::WriteAllText(
+            (Join-Path $distDir 'SHA256SUMS-windows-x86_64.txt'),
+            ($lines -join "`n") + "`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+      - name: Upload Windows checksums
+        uses: actions/upload-artifact@v7
+        with:
+          name: checksums-windows-x86_64
+          path: rvpn/dist/SHA256SUMS-windows-x86_64.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Windows assets to GitHub Release
+        if: needs.prepare_release.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare_release.outputs.release_tag }}
+        run: |
+          $assets = @(
+            'dist/rvpn-client-windows-x86_64.zip',
+            'dist/rvpn-server-windows-x86_64.zip'
+          )
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            gh release upload $env:RELEASE_TAG @assets --clobber
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            if ($attempt -lt 3) { Start-Sleep -Seconds (5 * $attempt) }
+          }
+          exit 1
+
   unix:
-    needs: [webui, rule_data]
+    needs: [webui, rule_data, prepare_release]
     name: rvpn-${{ matrix.artifact }}
     strategy:
       fail-fast: false
@@ -289,6 +430,8 @@ jobs:
             artifact: macos-aarch64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: rvpn
@@ -465,147 +608,92 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  publish:
-    name: Publish release assets
-    needs: [rule_data, windows, unix]
-    if: >-
-      (github.event_name == 'release' && github.event.release.tag_name != 'nightly') ||
-      (github.ref == 'refs/heads/main' &&
-       (github.event_name == 'push' || github.event_name == 'schedule' ||
-        github.event_name == 'workflow_dispatch'))
+      - name: Verify linkage and package Unix release assets
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+        run: |
+          set -euo pipefail
+          python3 ../scripts/check-release-linkage.py "$ARTIFACT" target/release/rvpn
+          python3 ../scripts/check-release-linkage.py "$ARTIFACT" target/release/rvpn-server
+          [[ -s target/release/rules/easylist.txt && -s target/release/rules/gfwlist.txt ]]
+          mkdir -p dist
+          tar -czf "dist/rvpn-client-${ARTIFACT}.tar.gz" -C target/release \
+            rvpn rvpn.sha256 client.toml.example rules
+          if [[ "$ARTIFACT" == linux-* ]]; then
+            cp ../scripts/install-server.sh ../scripts/install_server.py ../scripts/caddy_ech.py target/release/
+            tar -czf "dist/rvpn-server-${ARTIFACT}.tar.gz" -C target/release \
+              rvpn-server rvpn-server.sha256 server.toml.example \
+              install-server.sh install_server.py caddy_ech.py
+          else
+            tar -czf "dist/rvpn-server-${ARTIFACT}.tar.gz" -C target/release \
+              rvpn-server rvpn-server.sha256 server.toml.example
+          fi
+          if command -v sha256sum >/dev/null; then
+            (cd dist && sha256sum -- "rvpn-client-${ARTIFACT}.tar.gz" "rvpn-server-${ARTIFACT}.tar.gz" > "SHA256SUMS-${ARTIFACT}.txt")
+          else
+            (cd dist && shasum -a 256 -- "rvpn-client-${ARTIFACT}.tar.gz" "rvpn-server-${ARTIFACT}.tar.gz" > "SHA256SUMS-${ARTIFACT}.txt")
+          fi
+
+      - name: Upload Unix checksums
+        uses: actions/upload-artifact@v7
+        with:
+          name: checksums-${{ matrix.artifact }}
+          path: rvpn/dist/SHA256SUMS-${{ matrix.artifact }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Unix assets to GitHub Release
+        if: needs.prepare_release.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare_release.outputs.release_tag }}
+          ARTIFACT: ${{ matrix.artifact }}
+        run: |
+          set -euo pipefail
+          assets=(
+            "dist/rvpn-client-${ARTIFACT}.tar.gz"
+            "dist/rvpn-server-${ARTIFACT}.tar.gz"
+          )
+          for attempt in 1 2 3; do
+            if gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber; then
+              exit 0
+            fi
+            if [[ "$attempt" -lt 3 ]]; then
+              sleep $((5 * attempt))
+            fi
+          done
+          exit 1
+
+  publish_checksums:
+    name: Publish combined SHA256SUMS
+    needs: [prepare_release, windows, unix]
+    if: always() && !cancelled() && needs.prepare_release.outputs.should_publish == 'true'
     runs-on: ubuntu-24.04
-    concurrency:
-      group: release-assets-${{ github.event_name == 'release' && github.event.release.tag_name || 'nightly' }}
-      cancel-in-progress: false
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Download all platform artifacts
+      - name: Download available platform checksums
         uses: actions/download-artifact@v7
         with:
-          pattern: rvpn-*
-          path: downloads
+          pattern: checksums-*
+          path: checksums
+          merge-multiple: true
 
-      - name: Install binary inspection tools
-        run: |
-          if ! command -v llvm-readobj >/dev/null || ! command -v llvm-objdump >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y llvm
-          fi
-
-      - name: Package release assets
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          count=0
-          for dir in downloads/rvpn-*; do
-            name="${dir##*/}"
-            if [[ "$name" == rvpn-client-* ]]; then
-              binary=rvpn
-              config=client.toml.example
-            elif [[ "$name" == rvpn-server-* ]]; then
-              binary=rvpn-server
-              config=server.toml.example
-            else
-              echo "Unexpected artifact: $name" >&2
-              exit 1
-            fi
-            if [[ "$name" == *-windows-* ]]; then
-              binary="${binary}.exe"
-              (cd "$dir" && sha256sum -c "${binary}.sha256")
-              python3 scripts/check-release-linkage.py "${name#rvpn-*-}" "$dir/$binary"
-              if [[ "$name" == rvpn-client-* ]]; then
-                [[ -s "$dir/rules/easylist.txt" && -s "$dir/rules/gfwlist.txt" ]]
-                (cd "$dir" && zip -q -r "${GITHUB_WORKSPACE}/dist/${name}.zip" "$binary" "${binary}.sha256" "$config" rules wintun.dll Wintun-LICENSE.txt)
-              else
-                (cd "$dir" && zip -q -j "${GITHUB_WORKSPACE}/dist/${name}.zip" "$binary" "${binary}.sha256" "$config")
-              fi
-            else
-              (cd "$dir" && sha256sum -c "${binary}.sha256")
-              chmod +x "$dir/$binary"
-              python3 scripts/check-release-linkage.py "${name#rvpn-*-}" "$dir/$binary"
-              if [[ "$name" == rvpn-client-* ]]; then
-                [[ -s "$dir/rules/easylist.txt" && -s "$dir/rules/gfwlist.txt" ]]
-                tar -czf "dist/${name}.tar.gz" -C "$dir" "$binary" "${binary}.sha256" "$config" rules
-              elif [[ "$name" == rvpn-server-linux-* ]]; then
-                cp scripts/install-server.sh scripts/install_server.py scripts/caddy_ech.py "$dir/"
-                tar -czf "dist/${name}.tar.gz" -C "$dir" "$binary" "${binary}.sha256" "$config" install-server.sh install_server.py caddy_ech.py
-              else
-                tar -czf "dist/${name}.tar.gz" -C "$dir" "$binary" "${binary}.sha256" "$config"
-              fi
-            fi
-            count=$((count + 1))
-          done
-          if [[ "$count" -ne 10 ]]; then
-            echo "Expected 10 client/server artifacts, found $count" >&2
-            exit 1
-          fi
-          (cd dist && sha256sum -- *.tar.gz *.zip > SHA256SUMS.txt)
-
-      - name: Update nightly prerelease and replace assets
-        if: github.event_name != 'release'
+      - name: Combine and upload SHA256SUMS.txt
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare_release.outputs.release_tag }}
         run: |
           set -euo pipefail
-          date_utc="$(date -u +%Y%m%d)"
-          tag=nightly
-          title="Nightly ${date_utc} (${GITHUB_SHA:0:7})"
-          cat > nightly-notes.md <<EOF
-          Automated CLI client and server builds for Windows, Linux, and macOS.
-          Commit: ${GITHUB_SHA}
-          Linux binaries are fully statically linked. Windows binaries statically link the C/C++ runtime and import Windows system DLLs. macOS binaries use Apple system libraries and frameworks.
-          Client archives include refreshed routing rules, source hashes, and upstream license notices.
-          Client and server archives each include their corresponding example configuration.
-          See SHA256SUMS.txt for archive checksums. TUN routing requires platform-specific setup.
-          This prerelease and its assets are replaced by each nightly build.
-          EOF
-
-          # Keep the tag aligned with the binaries; never create per-run tags.
-          if gh api "repos/${GH_REPO}/git/ref/tags/${tag}" --silent; then
-            gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/${tag}" \
-              -f sha="$GITHUB_SHA" -F force=true --silent
-          else
-            gh api --method POST "repos/${GH_REPO}/git/refs" \
-              -f ref="refs/tags/${tag}" -f sha="$GITHUB_SHA" --silent
+          shopt -s nullglob
+          files=(checksums/SHA256SUMS-*.txt)
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "No platform checksums available to publish."
+            exit 0
           fi
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/* --clobber
-            gh release edit "$tag" --title "$title" --notes-file nightly-notes.md \
-              --prerelease --latest=false
-          else
-            gh release create "$tag" dist/* --verify-tag \
-              --title "$title" --notes-file nightly-notes.md --prerelease --latest=false
-          fi
-
-      - name: Remove superseded per-run nightly releases and tags
-        if: github.event_name != 'release'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
-            --jq '.[] | select(.prerelease == true) | .tag_name' > old-nightlies.txt
-          while IFS= read -r tag; do
-            if [[ "$tag" =~ ^nightly-[0-9]{8}-[0-9]+$ ]]; then
-              gh release delete "$tag" --yes --cleanup-tag
-            fi
-          done < old-nightlies.txt
-
-      - name: Replace assets on the published release
-        if: github.event_name == 'release'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          set -euo pipefail
-          gh release upload "$RELEASE_TAG" dist/* --clobber
+          LC_ALL=C sort -k2 "${files[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$RELEASE_TAG" SHA256SUMS.txt --clobber
