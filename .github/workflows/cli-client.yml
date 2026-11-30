@@ -158,7 +158,14 @@ jobs:
           Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
           Copy-Item "$unpacked/wintun/bin/amd64/wintun.dll" target/release/wintun.dll
           Copy-Item "$unpacked/wintun/LICENSE.txt" target/release/Wintun-LICENSE.txt
-          Copy-Item target/release/wintun.dll target/ci-test/deps/wintun.dll
+          $artifacts = cargo test --profile ci-test --locked --package rvpn-client --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $testExe = $artifacts |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'rvpn_client' -and $_.executable } |
+            Select-Object -ExpandProperty executable -Last 1
+          if (-not $testExe) { throw 'Could not locate rvpn-client test executable' }
+          Copy-Item -Force target/release/wintun.dll (Join-Path (Split-Path -Parent $testExe) 'wintun.dll')
           cargo test --profile ci-test --locked --package rvpn-client --lib tun_routes:: -- --include-ignored
 
       - name: Test automatic VPN server bypass
