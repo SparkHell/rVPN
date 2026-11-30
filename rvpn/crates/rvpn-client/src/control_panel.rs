@@ -699,11 +699,9 @@ impl ControlPanel {
     }
 
     fn setup_password(&self, password: &str) -> Result<String> {
-        use rand::RngCore as _;
         anyhow::ensure!(password.len() >= 6, "密码长度至少需要 6 位");
         anyhow::ensure!(!self.has_password(), "控制面板密码已设置，请直接登录");
-        let mut salt = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut salt);
+        let salt: [u8; 16] = rand::random();
         let hash = Self::derive_password_hash(&salt, password);
         let payload = serde_json::to_vec_pretty(&json!({
             "salt": hex::encode(salt),
@@ -1159,7 +1157,10 @@ async fn connection(
                 return response(&mut socket, "400 Bad Request", "application/json", err.as_bytes(), false).await;
             }
         };
-        let password = parsed.get("password").and_then(Value::as_str).unwrap_or("");
+        let Some(password) = parsed.get("password").and_then(Value::as_str) else {
+            let err = json!({"ok": false, "error": "缺少密码字段"}).to_string();
+            return response(&mut socket, "400 Bad Request", "application/json", err.as_bytes(), false).await;
+        };
         if path == "/api/auth/setup" {
             match panel.setup_password(password) {
                 Ok(token) => {

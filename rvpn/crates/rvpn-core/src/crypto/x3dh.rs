@@ -507,9 +507,10 @@ pub fn mix_server_ephemeral(
     let mut ikm = zeroize::Zeroizing::new([0u8; 64]);
     ikm[..32].copy_from_slice(x3dh_secret);
     ikm[32..].copy_from_slice(&*dh_eph);
-    let mut out = [0u8; 32];
-    super::hkdf_derive_into(&[], &*ikm, b"R-VPN-v2 ForwardSecrecy", &mut out);
-    Ok(out)
+    let derived = super::hkdf_derive(&[], &*ikm, b"R-VPN-v2 ForwardSecrecy", 32);
+    Ok(derived
+        .try_into()
+        .expect("HKDF output length matches 32 bytes"))
 }
 
 /// Perform X25519 Diffie-Hellman, rejecting low-order / non-contributory points.
@@ -527,9 +528,10 @@ fn x25519_diffie_hellman(private_key: &[u8; 32], public_key: &[u8; 32]) -> crate
 
 /// Derive shared secret from DH results
 fn derive_shared_secret(dh_results: &[u8]) -> SharedSecret {
-    let mut result = [0u8; 32];
-    super::hkdf_derive_into(&[], dh_results, b"R-VPN-v1 X3DH", &mut result);
-    result
+    let derived = super::hkdf_derive(&[], dh_results, b"R-VPN-v1 X3DH", 32);
+    derived
+        .try_into()
+        .expect("HKDF output length matches 32 bytes")
 }
 
 #[cfg(test)]
