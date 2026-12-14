@@ -1389,35 +1389,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_dns_resolution() {
-        let resolver = DnsResolver::new(true, 300, 1000, true, true, vec![]);
-        let addrs = resolver.resolve("cloudflare.com", 443).await;
-        assert!(addrs.is_ok());
-        assert!(!addrs.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_ipv4_preference() {
-        let resolver = DnsResolver::new(true, 300, 1000, true, true, vec![]);
-        let addrs = resolver.resolve("cloudflare.com", 443).await.unwrap();
-
-        // Check that IPv4 addresses come before IPv6
-        let mut saw_ipv6 = false;
-        for addr in &addrs {
-            match addr.ip() {
-                IpAddr::V4(_) => {
-                    if saw_ipv6 {
-                        panic!("IPv4 address found after IPv6 address");
-                    }
-                }
-                IpAddr::V6(_) => {
-                    saw_ipv6 = true;
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn concurrent_endpoint_queries_share_an_uncached_lookup() {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let resolver = DnsResolver::new(false, 300, 100, false, true, vec![])
@@ -1444,8 +1415,17 @@ mod tests {
 
     #[tokio::test]
     async fn udp_lookup_prefers_ipv6_and_keeps_ipv4() {
+        check_dual_stack_lookup(false, ["[2001:db8::1]:443", "192.0.2.1:443"]).await;
+    }
+
+    #[tokio::test]
+    async fn udp_lookup_prefers_ipv4_and_keeps_ipv6() {
+        check_dual_stack_lookup(true, ["192.0.2.1:443", "[2001:db8::1]:443"]).await;
+    }
+
+    async fn check_dual_stack_lookup(prefer_ipv4: bool, expected: [&str; 2]) {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let resolver = DnsResolver::new(true, 300, 1000, true, false, vec![upstream.local_addr().unwrap()]);
+        let resolver = DnsResolver::new(true, 300, 1000, true, prefer_ipv4, vec![upstream.local_addr().unwrap()]);
         let server = tokio::spawn(async move {
             for _ in 0..2 {
                 let mut buf = [0u8; 512];
@@ -1467,7 +1447,7 @@ mod tests {
             }
         });
         let addresses = resolver.resolve("dual-stack.example", 443).await.unwrap();
-        assert_eq!(addresses, ["[2001:db8::1]:443".parse().unwrap(), "192.0.2.1:443".parse().unwrap()]);
+        assert_eq!(addresses, expected.map(|addr| addr.parse::<SocketAddr>().unwrap()));
         assert_eq!(resolver.resolve("dual-stack.example", 443).await.unwrap(), addresses);
         server.await.unwrap();
     }
