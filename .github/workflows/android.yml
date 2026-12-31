@@ -55,7 +55,7 @@ jobs:
 
       - name: Install Android SDK and NDK
         run: |
-          sdkmanager --install "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$ANDROID_NDK_VERSION"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$ANDROID_NDK_VERSION"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
 
       - name: Install the Android target for the pinned Rust toolchain
