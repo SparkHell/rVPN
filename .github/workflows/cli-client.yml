@@ -204,6 +204,11 @@ jobs:
         run: |
           rustc --version
           cargo --version
+          rustfmt --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rustfmt = rustup which rustfmt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTFMT=$rustfmt" >> $env:GITHUB_ENV
 
       - name: Cache Cargo dependencies and build outputs
         id: rust-cache

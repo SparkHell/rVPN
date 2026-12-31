@@ -1,2 +1,4 @@
 [toolchain]
 channel = "1.100.0"
+# boring-sys 5.7.2 reads the ErrLib type from rustfmt-formatted bindgen output.
+components = ["rustfmt"]
