@@ -5,7 +5,7 @@
 
 rVPN is a stealth VPN with end-to-end encryption. Traffic is encrypted on your device and decrypted only by its destination. The relay server in between forwards ciphertext it cannot read.
 
-This repository contains the core Rust implementation: the client, server, protocol libraries, and mobile FFI bindings. The native macOS, iOS, and Android apps are maintained separately.
+This repository contains the core Rust implementation: the client, server, protocol libraries, and mobile FFI bindings. The Flutter Android client is in [app/](app/README.md). The native macOS and iOS apps are maintained separately.
 
 ## Architecture
 
@@ -652,7 +652,7 @@ cargo build --release --package rvpn-mobile --target aarch64-apple-darwin --feat
 cargo build --release --package rvpn-mobile --target aarch64-linux-android --features android-direct-tun
 ```
 
-The native app source code (Swift, Kotlin/Flutter) is not included in this repository.
+For the Android ARM64 debug APK, run `./app/build-android.sh` after following the [Android setup](app/README.md).
 
 ### Routing rule data
 

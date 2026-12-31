@@ -101,7 +101,10 @@ static TRACING_INITIALIZED: std::sync::atomic::AtomicBool =
 // ============================================================================
 
 #[no_mangle]
-pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnInitialize() -> c_int {
+pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnInitialize(
+    _env: *mut RawJNIEnv,
+    _class: jclass,
+) -> c_int {
     // Only initialize once. Do NOT call tracing_subscriber::init() here —
     // it calls set_global_default() which panics if a subscriber is already set.
     // On Android, MIUI/Xiaomi system components often initialize logging before
@@ -453,7 +456,7 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnStart(
         return ERROR_INVALID_CONFIG;
     }
 
-    let start_result = Java_com_rvpn_client_core_RustVPNCore_rvpnTunStart();
+    let start_result = start_tunnel();
     if start_result != 0 {
         set_last_error("Failed to start TUN client");
         return ERROR_INVALID_CONFIG;
@@ -467,7 +470,7 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnStart(
 pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnStop() -> c_int {
     logcat_info!("[Android_TUN_FFI] rvpnStop() called");
     Java_com_rvpn_client_core_RustVPNCore_rvpnTunStop();
-    Java_com_rvpn_client_core_RustVPNCore_rvpnTunDestroy();
+    destroy_tunnel();
     logcat_info!("[Android_TUN_FFI] rvpnStop() - TUN client stopped");
     SUCCESS
 }
@@ -814,7 +817,14 @@ fn create_tun_client_impl(json_str: &str) -> c_int {
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunStart() -> c_int {
+pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunStart(
+    _env: *mut RawJNIEnv,
+    _class: jclass,
+) -> c_int {
+    start_tunnel()
+}
+
+fn start_tunnel() -> c_int {
     logcat_info!("[Android_TUN_FFI] rvpnTunStart() called");
 
     let client = match TUN_CLIENT.lock().clone() {
@@ -855,7 +865,10 @@ pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunStart() -> c_int 
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunGetState() -> c_int {
+pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunGetState(
+    _env: *mut RawJNIEnv,
+    _class: jclass,
+) -> c_int {
     match TUN_CLIENT.lock().clone() {
         Some(client) => client.get_state() as c_int,
         None => ERROR_NOT_INITIALIZED,
@@ -985,7 +998,10 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunGetIpBuffe
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunGetMtu() -> c_int {
+pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunGetMtu(
+    _env: *mut RawJNIEnv,
+    _class: jclass,
+) -> c_int {
     let client = match TUN_CLIENT.lock().clone() {
         Some(c) => c.clone(),
         None => return 0,
@@ -1000,19 +1016,40 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunWritePacke
     _class: jclass,
     data: jni_sys::jbyteArray,
 ) -> jni_sys::jint {
-    if env_ptr.is_null() || data.is_null() {
+    write_packet(env_ptr, data, None)
+}
+
+/// Kotlin reuses its TUN buffer. Copy only the valid prefix into the owned queue entry.
+/// # Safety
+/// The JVM supplies this thread's environment and a local byte-array reference.
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunWritePacketPrefix(
+    env_ptr: *mut RawJNIEnv,
+    _class: jclass,
+    data: jni_sys::jbyteArray,
+    length: jni_sys::jint,
+) -> jni_sys::jint {
+    write_packet(env_ptr, data, Some(length))
+}
+
+unsafe fn write_packet(
+    env_ptr: *mut RawJNIEnv,
+    data: jni_sys::jbyteArray,
+    length: Option<i32>,
+) -> jni_sys::jint {
+    if data.is_null() {
         return ERROR_INVALID_CONFIG;
     }
-    let env = match jni::JNIEnv::from_raw(env_ptr) {
-        Ok(e) => e,
-        Err(_) => return ERROR_INVALID_CONFIG,
+    let Ok(env) = jni::JNIEnv::from_raw(env_ptr) else {
+        return ERROR_INVALID_CONFIG;
     };
     let java_array = jni::objects::JByteArray::from_raw(data);
-    let len = env.get_array_length(&java_array).unwrap_or(0) as usize;
-
-    if len == 0 || len > 65535 {
+    let capacity = env.get_array_length(&java_array).unwrap_or(0);
+    let len = length.unwrap_or(capacity);
+    if !(1..=65535).contains(&len) || len > capacity {
         return ERROR_INVALID_CONFIG;
     }
+    let len = len as usize;
 
     // Single allocation: copy JNI jbyte array directly into Vec<u8> backing storage
     let mut packet = vec![0u8; len];
@@ -1022,16 +1059,13 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunWritePacke
         return ERROR_INVALID_CONFIG;
     }
 
-    let client = match TUN_CLIENT.lock().clone() {
-        Some(c) => c.clone(),
-        None => return ERROR_NOT_INITIALIZED,
+    let Some(client) = TUN_CLIENT.lock().clone() else {
+        return ERROR_NOT_INITIALIZED;
     };
-
-    // Non-blocking send — avoids block_on() deadlock on the hot packet write path.
-    // This mirrors iOS rvpn_tun_write_packet() which uses try_send_packet().
     match client.try_send_packet(packet) {
         Ok(_) => SUCCESS,
-        Err(_) => ERROR_QUEUE_FULL,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => ERROR_QUEUE_FULL,
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => ERROR_NOT_INITIALIZED,
     }
 }
 
@@ -1041,32 +1075,27 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunReadPacket
     _class: jclass,
     buffer: jni_sys::jbyteArray,
 ) -> jni_sys::jint {
-    let client = match TUN_CLIENT.lock().clone() {
-        Some(c) => c.clone(),
-        None => return ERROR_NOT_INITIALIZED,
+    if buffer.is_null() || env_ptr.is_null() {
+        return ERROR_INVALID_CONFIG;
+    }
+    let Some(client) = TUN_CLIENT.lock().clone() else {
+        return ERROR_NOT_INITIALIZED;
     };
-
     match client.recv_packet_from_server() {
         Some(packet) => {
-            let packet_len = packet.len() as i32;
-
-            // Copy packet data into the Java byte array using JNI functions
-            let env = jni::JNIEnv::from_raw(env_ptr).unwrap();
-            let java_array = jni::objects::JByteArray::from_raw(buffer);
-            let len = env.get_array_length(&java_array).unwrap_or(0);
-            if packet_len > len {
-                logcat_error!(
-                    "[Android_TUN_FFI] Packet too large for buffer: {} > {}",
-                    packet_len,
-                    len
-                );
+            let Ok(env) = jni::JNIEnv::from_raw(env_ptr) else {
+                return ERROR_INVALID_CONFIG;
+            };
+            let array = jni::objects::JByteArray::from_raw(buffer);
+            if packet.len() > env.get_array_length(&array).unwrap_or(0) as usize {
                 return ERROR_INVALID_CONFIG;
             }
-            let _ = env.set_byte_array_region(&java_array, 0, unsafe {
-                std::slice::from_raw_parts(packet.as_ptr() as *const i8, packet_len as usize)
-            });
-
-            packet_len
+            let bytes = std::slice::from_raw_parts(packet.as_ptr().cast::<i8>(), packet.len());
+            if env.set_byte_array_region(&array, 0, bytes).is_err() {
+                let _ = env.exception_clear();
+                return ERROR_INVALID_CONFIG;
+            }
+            packet.len() as i32
         }
         None => ERROR_NO_DATA,
     }
@@ -1090,7 +1119,14 @@ pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunStop() -> c_int {
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunDestroy() {
+pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunDestroy(
+    _env: *mut RawJNIEnv,
+    _class: jclass,
+) {
+    destroy_tunnel();
+}
+
+fn destroy_tunnel() {
     logcat_info!("[Android_TUN_FFI] rvpnTunDestroy() called");
     Java_com_rvpn_client_core_RustVPNCore_rvpnTunStop();
     // Clear the client and runtime so rvpnTunCreate() can create fresh ones.
@@ -1539,4 +1575,37 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnValidateIdent
 
     logcat_info!("[Android_TUN_FFI] rvpnValidateIdentity() - identity is valid");
     0
+}
+
+/// Import a public deployment link. Called serially while the tunnel is stopped.
+/// # Safety
+/// The JVM supplies the current thread's environment and two Java strings.
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_prepareProfile(
+    env_ptr: *mut RawJNIEnv,
+    _class: jclass,
+    link: jstring,
+    directory: jstring,
+) -> jobject {
+    let Some(link) = jstring_to_rust(env_ptr, link) else { return std::ptr::null_mut() };
+    let Some(directory) = jstring_to_rust(env_ptr, directory) else { return std::ptr::null_mut() };
+    match crate::android_profile::prepare(&link, std::path::Path::new(&directory)) {
+        Ok(config) => make_env(env_ptr).new_string(config).map(|s| s.into_raw()).unwrap_or_default(),
+        Err(e) => {
+            set_last_error(&format!("导入失败：{e}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// Called by the JVM with the current thread's JNI environment.
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunGetDns(
+    env_ptr: *mut RawJNIEnv,
+    _class: jclass,
+) -> jobject {
+    let servers = TUN_CLIENT.lock().as_ref().map(|c| c.get_dns_servers()).unwrap_or_default();
+    let list = servers.iter().filter(|ip| ip.is_ipv4()).map(ToString::to_string).collect::<Vec<_>>();
+    make_env(env_ptr).new_string(list.join(",")).map(|s| s.into_raw()).unwrap_or_default()
 }

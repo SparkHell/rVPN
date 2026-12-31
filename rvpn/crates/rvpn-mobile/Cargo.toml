@@ -69,6 +69,7 @@ libc = "0.2"
 
 # Base64 encoding
 base64.workspace = true
+url = { workspace = true, optional = true }
 
 # Curve conversion
 curve25519-dalek.workspace = true
@@ -131,7 +132,7 @@ ios-direct-tun = ["rvpn-tls/rustls"]
 # Selects the boring TLS backend to retain Chrome ClientHello fingerprint mimicry.
 macos-direct-tun = ["rvpn-tls/boring"]
 # Enable Android Direct TUN mode (uses android_tun_ffi instead of legacy TunBridge)
-android-direct-tun = ["rustls", "tokio-rustls", "webpki-roots", "tokio-tungstenite/__rustls-tls", "rvpn-tls/rustls"]
+android-direct-tun = ["dep:url", "rustls", "tokio-rustls", "webpki-roots", "tokio-tungstenite/__rustls-tls", "rvpn-tls/rustls"]
 # Enable HarmonyOS NEXT NAPI FFI (uses rustls, same TLS stack as Android).
 # Consumed by the DevEco project at `rvpn-harmonyos/`.
 harmony-direct-tun = ["rustls", "tokio-rustls", "webpki-roots", "tokio-tungstenite/__rustls-tls"]

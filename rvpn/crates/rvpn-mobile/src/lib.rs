@@ -53,6 +53,8 @@ pub mod swift_crypto;
 #[cfg(feature = "android-direct-tun")]
 #[macro_use]
 pub mod android_tun;
+#[cfg(feature = "android-direct-tun")]
+mod android_profile;
 // Per-exit-server session state/logic for Android (multi-server routing port;
 // mirrors server_session.rs on iOS/macOS).
 #[cfg(feature = "android-direct-tun")]
