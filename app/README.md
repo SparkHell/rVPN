@@ -15,6 +15,12 @@ Run from the repository root.
 
 The script builds the optimized Rust core and packages a debug APK in `app/build/app/outputs/flutter-apk/app-debug.apk`. For Flutter development run `./app/build-android.sh --core-only` before `cd app && flutter run`. Rebuild the native library after Rust changes. The build script checks the packaged Rust library and JNI exports. The debug APK uses a development signing identity. Release builds require separate signing.
 
+## GitHub Actions
+
+[Android APK](https://github.com/SparkHell/rVPN/actions/workflows/android.yml) runs independently of desktop builds on relevant pushes to main and pull requests. Use **Run workflow** to build a branch manually. The job runs Flutter analysis, widget tests and Rust host tests before packaging the Android ARM64 debug APK and verifying its signature and JNI exports.
+
+Download the **rvpn-android-arm64-debug** artifact from a successful run within 14 days. After extraction, run `sha256sum -c SHA256SUMS.txt` in the extracted directory. Hosted runners generate temporary debug signing keys, so Android may reject an in-place upgrade from another run. Uninstalling the previous build deletes its local identity and profile.
+
 ## Connect
 
 1. Copy a trusted server's version 1 `rVPN://` deployment link. Importing another link replaces the active server. The client keeps its identity in Android private storage and shows only its public key. Imports write the new bundle to the inactive file before replacing the profile. An interrupted import leaves the previous profile usable. The original preferences and server.json remain readable on upgrade.

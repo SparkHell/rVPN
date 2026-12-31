@@ -1,0 +1,103 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &android_paths
+      - .github/workflows/android.yml
+      - app/**
+      - rvpn/Cargo.toml
+      - rvpn/Cargo.lock
+      - rvpn/rust-toolchain.toml
+      - rvpn/crates/*/Cargo.toml
+      - rvpn/crates/rvpn-mobile/**
+      - rvpn/crates/rvpn-core/**
+      - rvpn/crates/rvpn-tls/**
+      - rvpn/crates/rvpn-split-tunnel/**
+  pull_request:
+    paths: *android_paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: Android ARM64 debug
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ANDROID_NDK_VERSION: '28.2.13676358'
+      BUILD_TOOLS: '36.0.0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+          cache-dependency-path: |
+            app/android/**/*.gradle.kts
+            app/android/gradle.properties
+            app/android/gradle/wrapper/gradle-wrapper.properties
+
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version: '3.44.4'
+          cache: true
+
+      - name: Install Android SDK and NDK
+        run: |
+          sdkmanager --install "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$ANDROID_NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Install the Android target for the pinned Rust toolchain
+        working-directory: rvpn
+        run: |
+          rustc --version
+          rustup target add aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rvpn -> target
+          key: android-arm64-${{ env.ANDROID_NDK_VERSION }}
+          cache-bin: false
+
+      - name: Analyze and test Flutter
+        working-directory: app
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub
+
+      - name: Test the Android tunnel and profile importer on Linux
+        working-directory: rvpn
+        run: cargo test --profile ci-test --locked -p rvpn-mobile --features android-direct-tun --lib
+
+      - name: Build APK and verify packaged Rust library and JNI exports
+        run: ./app/build-android.sh
+
+      - name: Verify APK signature and generate checksum
+        run: |
+          mkdir -p dist
+          cp app/build/app/outputs/flutter-apk/app-debug.apk dist/rvpn-android-arm64-debug.apk
+          cd dist
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --verbose rvpn-android-arm64-debug.apk
+          sha256sum rvpn-android-arm64-debug.apk > SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rvpn-android-arm64-debug
+          path: |
+            dist/rvpn-android-arm64-debug.apk
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
