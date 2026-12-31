@@ -1,0 +1,52 @@
+name: Retry unassigned macOS builds
+
+on:
+  workflow_run:
+    workflows: ["CLI client and server"]
+    branches: [main]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt <= 3 &&
+      github.event.workflow_run.path == '.github/workflows/cli-client.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      contains(fromJSON('["schedule","push","workflow_dispatch"]'), github.event.workflow_run.event)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Retry one macOS job that never acquired a hosted runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          # A job rerun also rebuilds the combined checksums. GitHub accepts
+          # one rerun at a time, so prefer the job with the fewest attempts.
+          job=$(gh api "$api/runs/$RUN_ID/jobs?filter=latest" --jq '
+            .jobs | map(select(.conclusion != "success")) |
+            if all(.[];
+              (.name == "rvpn-macos-x86_64" or .name == "rvpn-macos-aarch64") and
+              .conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0)
+            then sort_by(.run_attempt) | .[0].id // empty
+            else empty end')
+          if [[ -z "$job" ]]; then
+            echo "No eligible macOS retry."
+            exit 0
+          fi
+
+          # Never republish an old nightly over a newer main build.
+          latest=$(gh api "$api/workflows/cli-client.yml/runs?branch=main&per_page=1" \
+            --jq '.workflow_runs[0] | [.id, .run_attempt, .status] | @tsv')
+          if [[ "$latest" != "$RUN_ID"$'\t'"$ATTEMPT"$'\t'completed ]]; then
+            echo "Build superseded or already retried."
+            exit 0
+          fi
+          gh api --method POST "$api/jobs/$job/rerun"
